@@ -1,0 +1,684 @@
+// Package relay implements Outpost Server's file-transfer routing relay:
+// plain SOCKS5 on RelayListen (default 127.0.0.1:15135) and an optional TLS
+// SOCKS5 listener on RelayTLSListen (default 127.0.0.1:15122). It pairs two
+// connections that present the same 40-char lowercase hex routing hash (the
+// second token may carry extra metadata after "||") and splices their byte
+// streams, enforcing pairing TTL, transfer deadlines, concurrency caps and an
+// aggregate per-pair byte limit.
+//
+// The relay is also usable in a server-initiated upload direction: a handler
+// registered with HandleIncoming is invoked once, after the SOCKS success
+// reply, when a client connects with the registered hash.
+package relay
+
+import (
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"io"
+	"log"
+	"net"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultListen          = "127.0.0.1:15135"
+	defaultTLSListen       = "127.0.0.1:15122"
+	defaultMaxFileBytes    = 100 << 20
+	defaultPairTTL         = 60 * time.Second
+	defaultIdleTimeout     = 90 * time.Second
+	defaultTransferTimeout = 5 * time.Minute
+	defaultMaxPairs        = 256
+	defaultMaxPending      = 1024
+	handshakeTimeout       = 15 * time.Second
+)
+
+var (
+	socksSuccess = []byte{0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+	socksFailure = []byte{0x05, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}
+
+	errNotHash = errors.New("relay: routing token is not a lowercase sha1 hex hash")
+)
+
+// Config controls the relay listeners and transfer limits. Zero values pick
+// defaults; TLSConfig nil disables the TLS listener entirely.
+type Config struct {
+	Listen          string
+	TLSListen       string
+	TLSConfig       *tls.Config
+	MaxFileBytes    int64
+	PairTTL         time.Duration
+	IdleTimeout     time.Duration
+	TransferTimeout time.Duration
+	MaxPairs        int
+	MaxPending      int
+	Log             *log.Logger
+}
+
+// Service is a running relay handle.
+type Service struct {
+	cfg Config
+	log *log.Logger
+
+	plainLn   net.Listener
+	tlsLn     net.Listener
+	plainPort int
+	tlsPort   int
+
+	done      chan struct{}
+	closeOnce sync.Once
+
+	mu       sync.Mutex
+	closed   bool
+	pending  map[string]*pendingConn
+	handlers map[string]func(net.Conn)
+	conns    map[net.Conn]struct{}
+	pairs    int
+}
+
+type pendingConn struct {
+	hash   string
+	conn   net.Conn
+	result chan net.Conn // buffered(1): peer delivered by the second connection
+}
+
+// New binds the plain listener and, when TLSConfig is non-nil, the TLS
+// listener. Listen addresses may use port 0; actual bound ports are available
+// through PlainPort and TLSPort.
+func New(cfg Config) (*Service, error) {
+	if strings.TrimSpace(cfg.Listen) == "" {
+		cfg.Listen = defaultListen
+	}
+	if cfg.MaxFileBytes <= 0 {
+		cfg.MaxFileBytes = defaultMaxFileBytes
+	}
+	if cfg.PairTTL <= 0 {
+		cfg.PairTTL = defaultPairTTL
+	}
+	if cfg.IdleTimeout <= 0 {
+		cfg.IdleTimeout = defaultIdleTimeout
+	}
+	if cfg.TransferTimeout <= 0 {
+		cfg.TransferTimeout = defaultTransferTimeout
+	}
+	if cfg.MaxPairs <= 0 {
+		cfg.MaxPairs = defaultMaxPairs
+	}
+	if cfg.MaxPending <= 0 {
+		cfg.MaxPending = defaultMaxPending
+	}
+	logger := cfg.Log
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+
+	s := &Service{
+		cfg:      cfg,
+		log:      logger,
+		done:     make(chan struct{}),
+		pending:  make(map[string]*pendingConn),
+		handlers: make(map[string]func(net.Conn)),
+		conns:    make(map[net.Conn]struct{}),
+	}
+
+	plainLn, err := net.Listen("tcp", cfg.Listen)
+	if err != nil {
+		return nil, err
+	}
+	s.plainLn = plainLn
+	s.plainPort = listenerPort(plainLn)
+
+	if cfg.TLSConfig != nil {
+		tlsAddr := strings.TrimSpace(cfg.TLSListen)
+		if tlsAddr == "" {
+			tlsAddr = defaultTLSListen
+		}
+		rawTLS, err := net.Listen("tcp", tlsAddr)
+		if err != nil {
+			_ = plainLn.Close()
+			return nil, err
+		}
+		tlsLn := tls.NewListener(rawTLS, cfg.TLSConfig.Clone())
+		s.tlsLn = tlsLn
+		s.tlsPort = listenerPort(rawTLS)
+	}
+
+	go s.acceptLoop(s.plainLn)
+	if s.tlsLn != nil {
+		go s.acceptLoop(s.tlsLn)
+	}
+	return s, nil
+}
+
+func listenerPort(ln net.Listener) int {
+	if ln == nil {
+		return 0
+	}
+	if ta, ok := ln.Addr().(*net.TCPAddr); ok {
+		return ta.Port
+	}
+	_, portStr, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		return 0
+	}
+	port, err := net.LookupPort("tcp", portStr)
+	if err == nil {
+		return port
+	}
+	return 0
+}
+
+// PlainPort returns the actual bound port of the plain SOCKS5 listener (0 if
+// none).
+func (s *Service) PlainPort() int { return s.plainPort }
+
+// TLSPort returns the actual bound port of the TLS listener (0 when disabled).
+func (s *Service) TLSPort() int { return s.tlsPort }
+
+// Done returns a channel closed when the service is closed.
+func (s *Service) Done() <-chan struct{} { return s.done }
+
+// Close stops the relay listeners and closes all pending, paired and handler
+// connections. It is safe to call more than once.
+func (s *Service) Close() {
+	if s == nil {
+		return
+	}
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		lns := make([]net.Listener, 0, 2)
+		if s.plainLn != nil {
+			lns = append(lns, s.plainLn)
+		}
+		if s.tlsLn != nil {
+			lns = append(lns, s.tlsLn)
+		}
+		conns := make([]net.Conn, 0, len(s.conns))
+		for c := range s.conns {
+			conns = append(conns, c)
+		}
+		s.handlers = make(map[string]func(net.Conn))
+		s.mu.Unlock()
+		close(s.done)
+		for _, ln := range lns {
+			_ = ln.Close()
+		}
+		for _, c := range conns {
+			_ = c.Close()
+		}
+	})
+}
+
+// HandleIncoming registers a one-shot handler for hash. When a client later
+// connects with that routing hash (plain "hash" or "hash||meta"), the relay
+// sends the SOCKS5 success reply and invokes fn with the server-side conn.
+// The connection is closed when fn returns. It returns false when the service
+// is closed, fn is nil, the hash is invalid, or a handler is already pending.
+func (s *Service) HandleIncoming(hash string, fn func(net.Conn)) bool {
+	if s == nil || fn == nil || !validHash(hash) {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	if _, exists := s.handlers[hash]; exists {
+		return false
+	}
+	s.handlers[hash] = fn
+	return true
+}
+
+func (s *Service) acceptLoop(ln net.Listener) {
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			s.mu.Lock()
+			closed := s.closed
+			s.mu.Unlock()
+			if closed {
+				return
+			}
+			var ne net.Error
+			if errors.As(err, &ne) && ne.Timeout() {
+				continue
+			}
+			return
+		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			_ = c.Close()
+			return
+		}
+		s.conns[c] = struct{}{}
+		s.mu.Unlock()
+		go s.serveConn(c)
+	}
+}
+
+func (s *Service) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *Service) closeConn(c net.Conn) {
+	if c == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.conns, c)
+	s.mu.Unlock()
+	_ = c.Close()
+}
+
+func (s *Service) sendFailure(c net.Conn) {
+	_ = c.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	_, _ = c.Write(socksFailure)
+}
+
+// serveConn owns a connection until it is either handed off as the second
+// half of a pair (to the first waiter) or closed here.
+func (s *Service) serveConn(c net.Conn) {
+	token, err := s.handshake(c)
+	if err != nil {
+		s.closeConn(c)
+		return
+	}
+	_ = c.SetDeadline(time.Time{})
+	hash := hashFromToken(token)
+	if hash == "" {
+		s.sendFailure(c)
+		s.closeConn(c)
+		return
+	}
+
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		s.closeConn(c)
+		return
+	}
+	if fn, ok := s.handlers[hash]; ok {
+		delete(s.handlers, hash)
+		s.mu.Unlock()
+		_ = c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+		if err := writeFull(c, socksSuccess); err != nil {
+			s.closeConn(c)
+			return
+		}
+		_ = c.SetDeadline(time.Now().Add(s.cfg.TransferTimeout))
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					s.log.Printf("relay: incoming handler panic: %v", r)
+				}
+			}()
+			fn(c)
+		}()
+		s.closeConn(c)
+		return
+	}
+	if p, ok := s.pending[hash]; ok {
+		if s.pairs >= s.cfg.MaxPairs {
+			s.mu.Unlock()
+			s.sendFailure(c)
+			s.closeConn(c)
+			return
+		}
+		delete(s.pending, hash)
+		s.pairs++
+		// The first connection already received its SOCKS success reply when
+		// it became pending; only the second gets its reply in runPair.
+		select {
+		case p.result <- c:
+		default:
+			s.pairs--
+			s.pending[hash] = p
+			s.mu.Unlock()
+			s.sendFailure(c)
+			s.closeConn(c)
+			return
+		}
+		s.mu.Unlock()
+		// Ownership of c transfers to the first waiter's runPair.
+		return
+	}
+	if len(s.pending) >= s.cfg.MaxPending {
+		s.mu.Unlock()
+		s.sendFailure(c)
+		s.closeConn(c)
+		return
+	}
+	p := &pendingConn{hash: hash, conn: c, result: make(chan net.Conn, 1)}
+	s.pending[hash] = p
+	// Send the SOCKS5 CONNECT success reply immediately, before the peer
+	// connects. Receivers need it to send <streamhost-used/> to the
+	// initiator; the initiator only dials the relay after that arrives.
+	// Waiting for the partner first would deadlock every transfer.
+	_ = c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	if err := writeFull(c, socksSuccess); err != nil {
+		if cur, ok := s.pending[hash]; ok && cur == p {
+			delete(s.pending, hash)
+		}
+		s.mu.Unlock()
+		s.closeConn(c)
+		return
+	}
+	// A second connection for the same hash may already have arrived and
+	// delivered itself while we were writing the reply.
+	select {
+	case peer := <-p.result:
+		s.mu.Unlock()
+		s.runPair(c, peer)
+		return
+	default:
+	}
+	s.mu.Unlock()
+
+	timer := time.NewTimer(s.cfg.PairTTL)
+	defer timer.Stop()
+	select {
+	case peer := <-p.result:
+		s.runPair(c, peer)
+		return
+	case <-timer.C:
+		s.mu.Lock()
+		if cur, ok := s.pending[hash]; ok && cur == p {
+			delete(s.pending, hash)
+			s.mu.Unlock()
+			s.closeConn(c)
+			return
+		}
+		s.mu.Unlock()
+		// The second connection removed the pending entry and delivered its
+		// conn to p.result while holding s.mu.
+		peer := <-p.result
+		s.runPair(c, peer)
+		return
+	case <-s.done:
+		s.mu.Lock()
+		if cur, ok := s.pending[hash]; ok && cur == p {
+			delete(s.pending, hash)
+			s.mu.Unlock()
+			s.closeConn(c)
+			return
+		}
+		s.mu.Unlock()
+		peer := <-p.result
+		s.runPair(c, peer)
+		return
+	}
+}
+
+// runPair joins the pending first connection (a, which has already received
+// its SOCKS5 success reply) with the second connection (b). Only b still
+// needs the success reply; writing one to a again would inject stray bytes
+// into the file stream.
+func (s *Service) runPair(a, b net.Conn) {
+	defer func() {
+		s.mu.Lock()
+		if s.pairs > 0 {
+			s.pairs--
+		}
+		s.mu.Unlock()
+	}()
+	_ = b.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	if err := writeFull(b, socksSuccess); err != nil {
+		s.closeConn(a)
+		s.closeConn(b)
+		return
+	}
+	_ = a.SetWriteDeadline(time.Time{})
+	_ = b.SetWriteDeadline(time.Time{})
+	s.splice(a, b)
+}
+
+// splice copies bytes in both directions with deadlines and an aggregate
+// per-pair byte cap. When either direction ends or the cap is hit both
+// connections are closed.
+func (s *Service) splice(a, b net.Conn) {
+	defer s.closeConn(a)
+	defer s.closeConn(b)
+
+	var (
+		used  int64
+		capMu sync.Mutex
+	)
+	max := s.cfg.MaxFileBytes
+	take := func(n int) (allowed int, exceeded bool) {
+		capMu.Lock()
+		defer capMu.Unlock()
+		if used >= max {
+			return 0, true
+		}
+		rem := max - used
+		if int64(n) > rem {
+			used = max
+			return int(rem), true
+		}
+		used += int64(n)
+		return n, false
+	}
+
+	totalDeadline := time.Now().Add(s.cfg.TransferTimeout)
+	transfer := func(dst, src net.Conn) {
+		buf := make([]byte, 32*1024)
+		for {
+			deadline := time.Now().Add(s.cfg.IdleTimeout)
+			if deadline.After(totalDeadline) {
+				deadline = totalDeadline
+			}
+			_ = src.SetReadDeadline(deadline)
+			n, rerr := src.Read(buf)
+			if n > 0 {
+				allowed, exceeded := take(n)
+				if allowed > 0 {
+					wdeadline := time.Now().Add(s.cfg.IdleTimeout)
+					if wdeadline.After(totalDeadline) {
+						wdeadline = totalDeadline
+					}
+					_ = dst.SetWriteDeadline(wdeadline)
+					if _, werr := dst.Write(buf[:allowed]); werr != nil {
+						return
+					}
+				}
+				if exceeded {
+					return
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
+
+	done := make(chan struct{}, 2)
+	go func() {
+		transfer(b, a)
+		done <- struct{}{}
+	}()
+	go func() {
+		transfer(a, b)
+		done <- struct{}{}
+	}()
+	<-done
+	s.closeConn(a)
+	s.closeConn(b)
+	<-done
+}
+
+func (s *Service) handshake(c net.Conn) (string, error) {
+	_ = c.SetDeadline(time.Now().Add(handshakeTimeout))
+	var hdr [2]byte
+	if _, err := io.ReadFull(c, hdr[:]); err != nil {
+		return "", err
+	}
+	if hdr[0] != 0x05 {
+		return "", errors.New("relay: bad socks version")
+	}
+	nm := int(hdr[1])
+	if nm <= 0 {
+		return "", errors.New("relay: empty method list")
+	}
+	methods := make([]byte, nm)
+	if _, err := io.ReadFull(c, methods); err != nil {
+		return "", err
+	}
+	hasNoAuth := false
+	for _, m := range methods {
+		if m == 0x00 {
+			hasNoAuth = true
+			break
+		}
+	}
+	if !hasNoAuth {
+		_, _ = c.Write([]byte{0x05, 0xff})
+		return "", errors.New("relay: no acceptable auth method")
+	}
+	if err := writeFull(c, []byte{0x05, 0x00}); err != nil {
+		return "", err
+	}
+
+	var req [4]byte
+	if _, err := io.ReadFull(c, req[:]); err != nil {
+		return "", err
+	}
+	if req[0] != 0x05 || req[1] != 0x01 {
+		s.sendFailure(c)
+		return "", errors.New("relay: unsupported socks command")
+	}
+	var token string
+	switch req[3] {
+	case 0x01:
+		ip := make([]byte, 4)
+		if _, err := io.ReadFull(c, ip); err != nil {
+			return "", err
+		}
+		token = net.IP(ip).String()
+	case 0x03:
+		var lb [1]byte
+		if _, err := io.ReadFull(c, lb[:]); err != nil {
+			return "", err
+		}
+		domain := make([]byte, int(lb[0]))
+		if _, err := io.ReadFull(c, domain); err != nil {
+			return "", err
+		}
+		token = string(domain)
+	case 0x04:
+		ip := make([]byte, 16)
+		if _, err := io.ReadFull(c, ip); err != nil {
+			return "", err
+		}
+		token = net.IP(ip).String()
+	default:
+		s.sendFailure(c)
+		return "", errors.New("relay: unsupported address type")
+	}
+	// Destination port is meaningless for routing tokens but is part of the
+	// SOCKS5 CONNECT request and must be consumed.
+	var port [2]byte
+	if _, err := io.ReadFull(c, port[:]); err != nil {
+		return "", err
+	}
+	_ = binary.BigEndian.Uint16(port[:])
+	if hashFromToken(token) == "" {
+		s.sendFailure(c)
+		return "", errNotHash
+	}
+	return token, nil
+}
+
+// hashFromToken returns the 40-char lowercase hex pairing hash from a routing
+// token ("hash" or "hash||meta..."), or "" when invalid.
+func hashFromToken(token string) string {
+	hash := token
+	if i := strings.Index(token, "||"); i >= 0 {
+		hash = token[:i]
+	}
+	if !validHash(hash) {
+		return ""
+	}
+	return hash
+}
+
+func validHash(hash string) bool {
+	if len(hash) != 40 {
+		return false
+	}
+	for i := 0; i < len(hash); i++ {
+		ch := hash[i]
+		if !((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f')) {
+			return false
+		}
+	}
+	return true
+}
+
+func writeFull(w io.Writer, b []byte) error {
+	for len(b) > 0 {
+		n, err := w.Write(b)
+		if err != nil {
+			return err
+		}
+		b = b[n:]
+	}
+	return nil
+}
+
+// ClientConnect performs the SOCKS5 no-auth greeting and CONNECT request with
+// token (plain hash for the sender/server direction, or hash||meta for a
+// receiver) and consumes the success reply. It is provided for server-side
+// senders and tests; the relay package itself has no server/store imports.
+func ClientConnect(c net.Conn, token string) error {
+	if len(token) > 255 {
+		return errors.New("relay: routing token exceeds SOCKS5 domain limit")
+	}
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		return err
+	}
+	gr := make([]byte, 2)
+	if _, err := io.ReadFull(c, gr); err != nil {
+		return err
+	}
+	if gr[0] != 0x05 || gr[1] != 0x00 {
+		return errors.New("relay: SOCKS5 auth rejected")
+	}
+	req := make([]byte, 0, 7+len(token))
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(token)))
+	req = append(req, []byte(token)...)
+	req = append(req, 0x00, 0x00)
+	if _, err := c.Write(req); err != nil {
+		return err
+	}
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return err
+	}
+	if hdr[0] != 0x05 || hdr[1] != 0x00 {
+		return errors.New("relay: SOCKS5 connect rejected")
+	}
+	switch hdr[3] {
+	case 0x01:
+		_, err := io.ReadFull(c, make([]byte, 6))
+		return err
+	case 0x03:
+		var lb [1]byte
+		if _, err := io.ReadFull(c, lb[:]); err != nil {
+			return err
+		}
+		_, err := io.ReadFull(c, make([]byte, int(lb[0])+2))
+		return err
+	case 0x04:
+		_, err := io.ReadFull(c, make([]byte, 18))
+		return err
+	default:
+		return errors.New("relay: bad SOCKS5 reply address type")
+	}
+}

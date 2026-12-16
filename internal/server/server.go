@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
+	"github.com/angelolandingin-dev/outpost-server/internal/relay"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 	"github.com/angelolandingin-dev/outpost-server/internal/xmlstream"
 )
@@ -38,6 +39,13 @@ const (
 	nsXEvent      = "jabber:x:event"
 	nsDelay       = "urn:xmpp:delay"
 	nsStanzas     = "urn:ietf:params:xml:ns:xmpp-stanzas"
+	nsMuc         = "http://jabber.org/protocol/muc"
+	nsMucUser     = "http://jabber.org/protocol/muc#user"
+	nsMucOwner    = "http://jabber.org/protocol/muc#owner"
+	nsMucAdmin    = "http://jabber.org/protocol/muc#admin"
+	nsDiscoItems  = "http://jabber.org/protocol/disco#items"
+	nsSI          = "http://jabber.org/protocol/si"
+	nsByteStreams = "http://jabber.org/protocol/bytestreams"
 )
 
 const (
@@ -60,6 +68,10 @@ type Server struct {
 
 	tlsMu     sync.RWMutex
 	tlsConfig *tls.Config
+
+	// File relay service (Phase 5C), started by StartFileRelay.
+	relayMu   sync.RWMutex
+	fileRelay *relay.Service
 
 	// offlineMu serializes offline-queue insertion with a connection's
 	// offline-drain -> ready transition so messages are never reordered or stranded.
@@ -114,6 +126,20 @@ func (s *Server) getTLSConfig() *tls.Config {
 
 func (s *Server) hasTLS() bool {
 	return s.getTLSConfig() != nil
+}
+
+// SetFileRelay publishes the running relay service for handlers.
+func (s *Server) SetFileRelay(r *relay.Service) {
+	s.relayMu.Lock()
+	s.fileRelay = r
+	s.relayMu.Unlock()
+}
+
+// FileRelay returns the currently running relay service (nil when disabled).
+func (s *Server) FileRelay() *relay.Service {
+	s.relayMu.RLock()
+	defer s.relayMu.RUnlock()
+	return s.fileRelay
 }
 
 // tlsRequired reports whether STARTTLS must be negotiated before SASL PLAIN.
@@ -196,6 +222,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	for _, ln := range lns {
 		_ = ln.Close()
 	}
+	if r := s.FileRelay(); r != nil {
+		r.Close()
+	}
 	for _, c := range active {
 		c.Close()
 	}
@@ -224,13 +253,14 @@ func (s *Server) handleConn(nc net.Conn) {
 	sendCh := make(chan string, sendQueueCap)
 	writeDone := make(chan struct{})
 	c := &Conn{
-		srv:       s,
-		nc:        nc,
-		br:        bufio.NewReaderSize(nc, 32*1024),
-		sendCh:    sendCh,
-		writeDone: writeDone,
-		sessionID: randomHex(8),
-		streamID:  randomHex(4),
+		srv:         s,
+		nc:          nc,
+		br:          bufio.NewReaderSize(nc, 32*1024),
+		sendCh:      sendCh,
+		writeDone:   writeDone,
+		sessionID:   randomHex(8),
+		streamID:    randomHex(4),
+		joinedRooms: make(map[string]string),
 	}
 
 	s.mu.Lock()
@@ -289,6 +319,9 @@ type Conn struct {
 	priority      string
 	closed        bool
 	cleaned       bool
+	// joinedRooms maps lowercase bare room JID -> occupant nick for rooms this
+	// connection has joined (protected by stateMu; Phase 5A).
+	joinedRooms map[string]string
 }
 
 type connSnapshot struct {
@@ -566,6 +599,7 @@ func (c *Conn) cleanup() {
 		if snap.available && !c.srv.hasAvailableSession(snap.user.ID, nil) {
 			c.srv.broadcastPresenceSnapshot(snap, false)
 		}
+		c.srv.cleanupRoomPresence(c, snap)
 	}
 }
 

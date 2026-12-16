@@ -330,6 +330,24 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 					c.handleVersion(n)
 					return
 				}
+			case nsMucOwner, nsMucAdmin:
+				if c.handleMucIQ(n, ch, typ) {
+					return
+				}
+				c.replyIQError(n, "cancel", "service-unavailable")
+				return
+			case nsDiscoItems:
+				if typ == "get" && c.handleDiscoItemsIQ(n, ch) {
+					return
+				}
+			case nsByteStreams:
+				if c.handleByteStreamIQ(n, ch, typ) {
+					return
+				}
+			}
+		case "si":
+			if c.handleSIQ(n, ch) {
+				return
 			}
 		case "vcard":
 			if !snap.bound || !snap.hasUser {
@@ -479,6 +497,7 @@ func (c *Conn) handleRosterGet(iq, _ *xmlstream.Node) {
 	reply.AddChild(q)
 	_ = c.writeNode(reply)
 	c.sendPresenceSnapshot(iq.Get("minify") == "1", iq.Get("syncpersonalmessage") == "1")
+	c.srv.sendRoomList(c)
 }
 
 func (c *Conn) sendPresenceSnapshot(minify, syncPmsg bool) {
@@ -565,6 +584,9 @@ func (s *Server) allConns() []*Conn {
 }
 
 func (c *Conn) handleDiscoInfo(n *xmlstream.Node) {
+	if c.srv.handleStreamerDiscoInfo(c, n) {
+		return
+	}
 	q := xmlstream.NewNS("query", nsDiscoInfo)
 	q.AddChild(xmlstream.NewNS("identity", nsDiscoInfo, "category", "server", "type", "im", "name", c.srv.cfg.CompanyName))
 	for _, f := range []string{
@@ -739,7 +761,8 @@ func (c *Conn) handlePresence(n *xmlstream.Node) {
 	to := strings.TrimSpace(n.Get("to"))
 	typ := strings.ToLower(strings.TrimSpace(n.Get("type")))
 	if to != "" {
-		// Directed presence (room joins, probes) is handled in Phase 5.
+		// Directed presence: room joins/leaves and probes (muc.go).
+		c.handleDirectedPresence(n)
 		return
 	}
 	if typ != "" && typ != "unavailable" && typ != "invisible" {
@@ -1005,13 +1028,27 @@ func (c *Conn) handleMessage(n *xmlstream.Node) {
 		return
 	}
 	to := strings.TrimSpace(n.Get("to"))
+	cmd := strings.TrimSpace(n.Get("cmd"))
+	mt := strings.TrimSpace(n.Get("mt"))
+
+	// Extension hooks (Phase 5A/5B/5C). Each returns true when the stanza is
+	// owned by that subsystem and must not reach the generic DM relay.
+	if c.handleRoomCommand(n, self, cmd) {
+		return
+	}
+	if c.handleHistoryCommand(n, self, cmd, mt) {
+		return
+	}
+	if c.handleFileCommand(n, self, cmd, mt) {
+		return
+	}
 	if to == "" {
-		// Server-directed commands (pin sync GET, room list sync) have no 'to'.
 		return
 	}
 	bare, _, domain, res := splitJID(to)
 	if strings.Contains(strings.ToLower(domain), "conference.") {
-		// Group chat / rooms are implemented in Phase 5.
+		// Group chat / rooms (muc.go).
+		c.handleRoomMessage(n, self)
 		return
 	}
 	if domain == "" || !strings.EqualFold(domain, c.srv.cfg.Domain) {
@@ -1039,6 +1076,9 @@ func (c *Conn) handleMessage(n *xmlstream.Node) {
 			return
 		}
 	}
+
+	// Persist direct message events (Phase 5B history hook).
+	c.srv.recordDirectMessage(self, n, targetID, bare)
 
 	// Emit <serverdelivered/> receipt on non-empty chat messages.
 	if msgType == "chat" && hasBody && targetID != self.user.ID {

@@ -31,7 +31,7 @@ var (
 const (
 	pbkdf2Iterations  = 600000
 	MaxOfflinePerUser = 5000
-	schemaVersion     = 2
+	schemaVersion     = 4
 )
 
 var dummySalt = []byte("outpost-dummy-salt-v2")
@@ -263,6 +263,108 @@ func (s *Store) migrate() error {
 		if _, err := s.db.Exec(`PRAGMA user_version = 2`); err != nil {
 			return err
 		}
+		cur = 2
+	}
+
+	if cur < 3 {
+		v3 := []string{
+			`CREATE TABLE IF NOT EXISTS rooms (
+				room_key TEXT PRIMARY KEY,
+				name TEXT NOT NULL,
+				photo_key TEXT NOT NULL DEFAULT '',
+				pin_message TEXT NOT NULL DEFAULT '',
+				admin_only INTEGER NOT NULL DEFAULT 0,
+				allow_leave INTEGER NOT NULL DEFAULT 1,
+				created_by INTEGER NOT NULL REFERENCES users(id),
+				updated_at TEXT NOT NULL,
+				is_active INTEGER NOT NULL DEFAULT 1
+			)`,
+			`CREATE TABLE IF NOT EXISTS room_members (
+				room_key TEXT NOT NULL REFERENCES rooms(room_key) ON DELETE CASCADE,
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				role TEXT NOT NULL DEFAULT 'M',
+				notify INTEGER NOT NULL DEFAULT 1,
+				last_seen_at TEXT NOT NULL DEFAULT '',
+				is_active INTEGER NOT NULL DEFAULT 1,
+				PRIMARY KEY (room_key, user_id)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_room_members_user ON room_members(user_id, is_active)`,
+		}
+		for _, q := range v3 {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 3`); err != nil {
+			return err
+		}
+		cur = 3
+	}
+
+	if cur < 4 {
+		v4 := []string{
+			`CREATE TABLE IF NOT EXISTS messages (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				msg_id TEXT NOT NULL,
+				convo_type TEXT NOT NULL,
+				convo_key TEXT NOT NULL,
+				sender_id INTEGER NOT NULL REFERENCES users(id),
+				recipient_id INTEGER,
+				body TEXT NOT NULL,
+				reply_to TEXT NOT NULL DEFAULT '',
+				is_file INTEGER NOT NULL DEFAULT 0,
+				file_meta TEXT NOT NULL DEFAULT '',
+				is_edited INTEGER NOT NULL DEFAULT 0,
+				is_deleted INTEGER NOT NULL DEFAULT 0,
+				reactions_json TEXT NOT NULL DEFAULT '{}',
+				ack_required INTEGER NOT NULL DEFAULT 0,
+				acked_by_json TEXT NOT NULL DEFAULT '{}',
+				created_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_convo ON messages(convo_type, convo_key, id)`,
+			`CREATE INDEX IF NOT EXISTS idx_messages_msgid ON messages(msg_id)`,
+			`CREATE TABLE IF NOT EXISTS starred_messages (
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				msg_id TEXT NOT NULL,
+				convo_key TEXT NOT NULL DEFAULT '',
+				body TEXT NOT NULL DEFAULT '',
+				mtype TEXT NOT NULL DEFAULT '',
+				is_file INTEGER NOT NULL DEFAULT 0,
+				is_room INTEGER NOT NULL DEFAULT 0,
+				created_at TEXT NOT NULL,
+				PRIMARY KEY (user_id, msg_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS dm_pins (
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				peer_id INTEGER NOT NULL,
+				pin_message TEXT NOT NULL DEFAULT '',
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (user_id, peer_id)
+			)`,
+			`CREATE TABLE IF NOT EXISTS read_receipts (
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				msg_id TEXT NOT NULL,
+				rmtype TEXT NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (user_id, msg_id, rmtype)
+			)`,
+			`CREATE TABLE IF NOT EXISTS user_settings (
+				user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				setting_key TEXT NOT NULL,
+				setting_value TEXT NOT NULL DEFAULT '',
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (user_id, setting_key)
+			)`,
+		}
+		for _, q := range v4 {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 4`); err != nil {
+			return err
+		}
+		cur = 4
 	}
 
 	return nil

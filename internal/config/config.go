@@ -22,6 +22,12 @@ const (
 	DefaultDomain        = "a"
 	DefaultServerVersion = "3.0.16.0"
 	DefaultCompanyName   = "Outpost Server"
+	// File relay ports (+1000 non-overlapping offset from Output Messenger
+	// Server's 14122 TLS / 14127 plain relay ranges).
+	DefaultRelayListen    = "127.0.0.1:15135"
+	DefaultRelayTLSListen = "127.0.0.1:15122"
+	DefaultMaxFileBytes   = 100 << 20 // 100 MiB
+	DefaultMaxPhotoBytes  = 5 << 20   // 5 MiB
 )
 
 type Config struct {
@@ -45,15 +51,32 @@ type Config struct {
 	RequireTLS bool `json:"requireTls,omitempty"`
 	// AllowInsecureRemote permits plaintext SASL PLAIN on non-loopback binds.
 	AllowInsecureRemote bool `json:"allowInsecureRemote,omitempty"`
+	// RelayListen is the plain SOCKS5 file relay listener (default 127.0.0.1:15135).
+	RelayListen string `json:"relayListen,omitempty"`
+	// RelayTLSListen is the TLS file relay listener (default 127.0.0.1:15122).
+	RelayTLSListen string `json:"relayTlsListen,omitempty"`
+	// PublicHost is the hostname/IP advertised in streamhost entries and disco
+	// results. Empty derives it from RelayListen (127.0.0.1 fallback).
+	PublicHost string `json:"publicHost,omitempty"`
+	// MaxFileBytes caps a single transferred file (default 100 MiB).
+	MaxFileBytes int64 `json:"maxFileBytes,omitempty"`
+	// MaxPhotoBytes caps avatars/room photos (default 5 MiB).
+	MaxPhotoBytes int64 `json:"maxPhotoBytes,omitempty"`
+	// NoRelay disables the file relay listeners entirely.
+	NoRelay bool `json:"noRelay,omitempty"`
 }
 
 func Default() Config {
 	return Config{
-		Domain:        DefaultDomain,
-		Listen:        DefaultListen,
-		DataDir:       "",
-		ServerVersion: DefaultServerVersion,
-		CompanyName:   DefaultCompanyName,
+		Domain:         DefaultDomain,
+		Listen:         DefaultListen,
+		DataDir:        "",
+		ServerVersion:  DefaultServerVersion,
+		CompanyName:    DefaultCompanyName,
+		RelayListen:    DefaultRelayListen,
+		RelayTLSListen: DefaultRelayTLSListen,
+		MaxFileBytes:   DefaultMaxFileBytes,
+		MaxPhotoBytes:  DefaultMaxPhotoBytes,
 	}
 }
 
@@ -106,6 +129,18 @@ func Load(path string) (Config, error) {
 	if strings.TrimSpace(cfg.CompanyName) == "" {
 		cfg.CompanyName = DefaultCompanyName
 	}
+	if strings.TrimSpace(cfg.RelayListen) == "" {
+		cfg.RelayListen = DefaultRelayListen
+	}
+	if strings.TrimSpace(cfg.RelayTLSListen) == "" {
+		cfg.RelayTLSListen = DefaultRelayTLSListen
+	}
+	if cfg.MaxFileBytes <= 0 {
+		cfg.MaxFileBytes = DefaultMaxFileBytes
+	}
+	if cfg.MaxPhotoBytes <= 0 {
+		cfg.MaxPhotoBytes = DefaultMaxPhotoBytes
+	}
 	return cfg, nil
 }
 
@@ -138,6 +173,43 @@ func (c Config) DBPath() string {
 // UserJID returns the bare JID for a numeric server user id ("87@a").
 func (c Config) UserJID(id int64) string {
 	return strconv.FormatInt(id, 10) + "@" + c.Domain
+}
+
+// RelayHost returns the host advertised in streamhost entries (publicHost if
+// configured, else the RelayListen host, else 127.0.0.1).
+func (c Config) RelayHost() string {
+	if h := strings.TrimSpace(c.PublicHost); h != "" {
+		return h
+	}
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(c.RelayListen)); err == nil {
+		host = strings.TrimSpace(host)
+		if host != "" && host != "0.0.0.0" && host != "::" && host != "[::]" {
+			return host
+		}
+	}
+	return "127.0.0.1"
+}
+
+// RelayPort returns the plain relay port (15135 when unparsable).
+func (c Config) RelayPort() int {
+	return portOf(strings.TrimSpace(c.RelayListen), 15135)
+}
+
+// RelayTLSPort returns the TLS relay port (15122 when unparsable).
+func (c Config) RelayTLSPort() int {
+	return portOf(strings.TrimSpace(c.RelayTLSListen), 15122)
+}
+
+func portOf(addr string, fallback int) int {
+	_, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fallback
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(p))
+	if err != nil || n <= 0 {
+		return fallback
+	}
+	return n
 }
 
 // IsLoopbackAddr reports whether a host:port listen address targets loopback only.
