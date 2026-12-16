@@ -31,7 +31,11 @@ const (
 	zipOfferTTL         = 10 * time.Minute
 	offlineOfferTTL     = 24 * time.Hour
 	offlineStorageQuota = int64(1 << 30) // 1 GiB cap for stored offline files
+	orphanOfflineGrace  = 15 * time.Minute
 )
+
+// offlineUserStorageQuota caps stored offline files per recipient user.
+var offlineUserStorageQuota = int64(128 << 20)
 
 var errNoPhotos = errors.New("no photos to send")
 
@@ -44,8 +48,75 @@ type pendingRelay struct {
 	senderSessionID string
 	senderFull      string
 	roomKey         string
+	roomSID         string
 	isRoom          bool
 	createdAt       time.Time
+}
+
+// roomTransfer tracks a server-buffered room file broadcast: one upload from
+// the sender is spooled to a blob that every accepting member downloads
+// independently through the persistent relay handler.
+type roomTransfer struct {
+	sid        string
+	offerID    string
+	hash       string
+	senderUID  int64
+	senderFull string
+	roomKey    string
+	roomBare   string
+	fileName   string
+	size       int64
+	createdAt  time.Time
+
+	mu            sync.Mutex
+	expires       time.Time
+	accepted      map[int64]bool
+	offered       map[int64]bool
+	uploadStarted bool
+	uploadDone    bool
+	blobPath      string
+}
+
+func (rt *roomTransfer) isExpired(now time.Time) bool {
+	if rt == nil {
+		return true
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return !rt.expires.IsZero() && now.After(rt.expires)
+}
+
+func (rt *roomTransfer) markAccepted(uid int64) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.accepted == nil {
+		rt.accepted = map[int64]bool{}
+	}
+	if rt.accepted[uid] {
+		return false
+	}
+	rt.accepted[uid] = true
+	return true
+}
+
+func (rt *roomTransfer) acceptedSnapshot() (uploadDone bool, blobPath string, uids []int64) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	uids = make([]int64, 0, len(rt.accepted))
+	for uid := range rt.accepted {
+		uids = append(uids, uid)
+	}
+	return rt.uploadDone, rt.blobPath, uids
+}
+
+func (rt *roomTransfer) acceptedUIDSnapshot() []int64 {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	uids := make([]int64, 0, len(rt.accepted))
+	for uid := range rt.accepted {
+		uids = append(uids, uid)
+	}
+	return uids
 }
 
 // pendingUpload tracks an accepted profile/room photo SI upload until the
@@ -97,11 +168,12 @@ type serverOffer struct {
 }
 
 type fileState struct {
-	mu       sync.Mutex
-	relays   map[string]*pendingRelay
-	uploads  map[string]*pendingUpload
-	captures map[string]*offlineCapture
-	offers   map[string]*serverOffer
+	mu        sync.Mutex
+	relays    map[string]*pendingRelay
+	uploads   map[string]*pendingUpload
+	captures  map[string]*offlineCapture
+	offers    map[string]*serverOffer
+	roomXfers map[string]*roomTransfer
 }
 
 var serverFileStates sync.Map // *Server -> *fileState
@@ -111,17 +183,19 @@ func (s *Server) filesState() *fileState {
 		return v.(*fileState)
 	}
 	fresh := &fileState{
-		relays:   make(map[string]*pendingRelay),
-		uploads:  make(map[string]*pendingUpload),
-		captures: make(map[string]*offlineCapture),
-		offers:   make(map[string]*serverOffer),
+		relays:    make(map[string]*pendingRelay),
+		uploads:   make(map[string]*pendingUpload),
+		captures:  make(map[string]*offlineCapture),
+		offers:    make(map[string]*serverOffer),
+		roomXfers: make(map[string]*roomTransfer),
 	}
 	v, _ := serverFileStates.LoadOrStore(s, fresh)
 	return v.(*fileState)
 }
 
-func (st *fileState) cleanupLocked(now time.Time) []string {
-	var expiredPaths []string
+func (st *fileState) cleanupLocked(now time.Time) ([]*serverOffer, []*roomTransfer) {
+	var expired []*serverOffer
+	var expiredRooms []*roomTransfer
 	for id, p := range st.relays {
 		if now.Sub(p.createdAt) > pendingRelayTTL {
 			delete(st.relays, id)
@@ -140,12 +214,16 @@ func (st *fileState) cleanupLocked(now time.Time) []string {
 	for id, o := range st.offers {
 		if !o.expires.IsZero() && now.After(o.expires) {
 			delete(st.offers, id)
-			if o.path != "" {
-				expiredPaths = append(expiredPaths, o.path)
-			}
+			expired = append(expired, o)
 		}
 	}
-	return expiredPaths
+	for sid, rt := range st.roomXfers {
+		if rt.isExpired(now) {
+			delete(st.roomXfers, sid)
+			expiredRooms = append(expiredRooms, rt)
+		}
+	}
+	return expired, expiredRooms
 }
 
 func removeFiles(paths []string) {
@@ -156,29 +234,78 @@ func removeFiles(paths []string) {
 	}
 }
 
-func (st *fileState) cleanup() {
-	st.mu.Lock()
-	paths := st.cleanupLocked(time.Now())
-	st.mu.Unlock()
-	removeFiles(paths)
-}
-
-// cleanupAll drops every pending entry and returns temporary files to remove
-// (used when the server/relay shuts down).
+// cleanupAll drops every pending entry and removes transient photo ZIP files.
+// Persisted offline file payloads and their records are left in place so they
+// survive a server restart.
 func (st *fileState) cleanupAll() {
 	st.mu.Lock()
 	var paths []string
 	for _, o := range st.offers {
-		if o.path != "" {
+		if o.kind != "offlineFile" && o.path != "" {
 			paths = append(paths, o.path)
 		}
+	}
+	for _, rt := range st.roomXfers {
+		rt.mu.Lock()
+		if rt.blobPath != "" {
+			paths = append(paths, rt.blobPath)
+		}
+		rt.mu.Unlock()
 	}
 	st.relays = make(map[string]*pendingRelay)
 	st.uploads = make(map[string]*pendingUpload)
 	st.captures = make(map[string]*offlineCapture)
 	st.offers = make(map[string]*serverOffer)
+	st.roomXfers = make(map[string]*roomTransfer)
 	st.mu.Unlock()
 	removeFiles(paths)
+}
+
+func (st *fileState) addRoomTransfer(rt *roomTransfer) {
+	if rt == nil || strings.TrimSpace(rt.sid) == "" {
+		return
+	}
+	st.mu.Lock()
+	st.roomXfers[rt.sid] = rt
+	st.mu.Unlock()
+}
+
+func (st *fileState) roomTransferBySID(sid string) *roomTransfer {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return nil
+	}
+	st.mu.Lock()
+	rt := st.roomXfers[sid]
+	st.mu.Unlock()
+	return rt
+}
+
+func (st *fileState) roomTransferByOfferID(offerID string) *roomTransfer {
+	offerID = strings.TrimSpace(offerID)
+	if offerID == "" {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, rt := range st.roomXfers {
+		if rt.offerID == offerID {
+			return rt
+		}
+	}
+	return nil
+}
+
+func (st *fileState) deleteRoomTransfer(sid string) *roomTransfer {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return nil
+	}
+	st.mu.Lock()
+	rt := st.roomXfers[sid]
+	delete(st.roomXfers, sid)
+	st.mu.Unlock()
+	return rt
 }
 
 func (st *fileState) addRelay(pr *pendingRelay) {
@@ -291,6 +418,142 @@ func (st *fileState) deleteOffer(id string) {
 	st.mu.Unlock()
 	if o != nil && o.path != "" {
 		_ = os.Remove(o.path)
+	}
+}
+
+// discardServerOffer removes a server-originated offer together with its
+// persisted offline-file record and stored payload.
+func (s *Server) discardServerOffer(off *serverOffer) {
+	if off == nil {
+		return
+	}
+	if off.kind == "offlineFile" {
+		_, _, _ = s.st.DeleteOfflineFile(off.id)
+	}
+	removeFiles([]string{off.path})
+}
+
+// forgetOfflineOfferRecord drops the DB record/queued stanza for a consumed
+// offline file offer while leaving the payload for the active stream.
+func (s *Server) forgetOfflineOfferRecord(off *serverOffer) {
+	if off != nil && off.kind == "offlineFile" {
+		_, _, _ = s.st.DeleteOfflineFile(off.id)
+	}
+}
+
+// offlineQuotaAllows reports whether addSize more bytes fit within both the
+// global offline storage cap and the recipient's per-user cap.
+func (s *Server) offlineQuotaAllows(targetUID, addSize int64) bool {
+	if addSize <= 0 {
+		return true
+	}
+	total, err := s.st.OfflineFileBytesTotal()
+	if err != nil || total+addSize > offlineStorageQuota {
+		return false
+	}
+	if offlineUserStorageQuota > 0 {
+		userBytes, err := s.st.OfflineFileBytesForUser(targetUID)
+		if err != nil || userBytes+addSize > offlineUserStorageQuota {
+			return false
+		}
+	}
+	return true
+}
+
+// loadOfflineFileOffers restores persisted offline file offers at startup,
+// dropping expired/missing records, then sweeps orphaned payload files.
+func (s *Server) loadOfflineFileOffers() {
+	files, err := s.st.ListOfflineFiles()
+	if err != nil {
+		s.Log.Printf("offline files: load failed: %v", err)
+		return
+	}
+	now := time.Now()
+	st := s.filesState()
+	for _, f := range files {
+		created, cerr := time.Parse(time.RFC3339, f.CreatedAt)
+		if cerr != nil {
+			created = now
+		}
+		expires, perr := time.Parse(time.RFC3339, f.ExpiresAt)
+		if perr != nil || !expires.After(now) {
+			s.discardServerOffer(&serverOffer{id: f.OfferID, kind: "offlineFile", path: f.Path})
+			continue
+		}
+		if fi, err := os.Stat(f.Path); err != nil || fi.IsDir() || fi.Size() <= 0 {
+			s.discardServerOffer(&serverOffer{id: f.OfferID, kind: "offlineFile", path: f.Path})
+			continue
+		}
+		st.addOffer(&serverOffer{
+			id:        f.OfferID,
+			kind:      "offlineFile",
+			targetUID: f.TargetUID,
+			path:      f.Path,
+			size:      f.Size,
+			hash:      f.Hash,
+			sid:       f.SID,
+			createdAt: created,
+			expires:   expires,
+		})
+	}
+	s.sweepOrphanOfflineFiles(0)
+}
+
+// cleanupExpiredFiles expires in-memory offers (and their DB records/files)
+// and removes unreferenced payload files older than the grace period.
+func (s *Server) cleanupExpiredFiles() {
+	st := s.filesState()
+	st.mu.Lock()
+	expired, expiredRooms := st.cleanupLocked(time.Now())
+	st.mu.Unlock()
+	for _, o := range expired {
+		s.discardServerOffer(o)
+	}
+	for _, rt := range expiredRooms {
+		rt.mu.Lock()
+		path := rt.blobPath
+		rt.mu.Unlock()
+		if r := s.FileRelay(); r != nil {
+			r.RemoveIncoming(rt.hash)
+			r.UnregisterHash(rt.hash)
+		}
+		removeFiles([]string{path})
+	}
+	s.sweepOrphanOfflineFiles(orphanOfflineGrace)
+}
+
+// sweepOrphanOfflineFiles deletes .bin payload files not referenced by any
+// offline_files row. A zero grace removes every orphan immediately.
+func (s *Server) sweepOrphanOfflineFiles(grace time.Duration) {
+	rows, err := s.st.ListOfflineFiles()
+	if err != nil {
+		return
+	}
+	referenced := make(map[string]struct{}, len(rows))
+	for _, f := range rows {
+		referenced[filepath.Clean(f.Path)] = struct{}{}
+	}
+	dir := s.offlineFilesDir()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	cutoff := time.Now().Add(-grace)
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".bin") {
+			continue
+		}
+		path := filepath.Join(dir, e.Name())
+		if _, ok := referenced[filepath.Clean(path)]; ok {
+			continue
+		}
+		if grace > 0 {
+			info, err := e.Info()
+			if err != nil || info.ModTime().After(cutoff) {
+				continue
+			}
+		}
+		_ = os.Remove(path)
 	}
 }
 

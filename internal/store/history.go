@@ -27,7 +27,7 @@ type ReactionEntry struct {
 	Emoji string `json:"emoji"`
 }
 
-const messageSelectCols = `id, msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, created_at`
+const messageSelectCols = `id, msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, votes, created_at`
 
 func scanStoredMessage(row interface{ Scan(dest ...any) error }) (*StoredMessage, error) {
 	var m StoredMessage
@@ -36,7 +36,7 @@ func scanStoredMessage(row interface{ Scan(dest ...any) error }) (*StoredMessage
 	err := row.Scan(
 		&m.ID, &m.MsgID, &m.ConvoType, &m.ConvoKey, &m.SenderID, &recipient,
 		&m.Body, &m.ReplyTo, &isFile, &m.FileMeta, &isEdited, &isDeleted,
-		&m.ReactionsJSON, &ackRequired, &m.AckedByJSON, &m.CreatedAt,
+		&m.ReactionsJSON, &ackRequired, &m.AckedByJSON, &m.Votes, &m.CreatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -100,11 +100,11 @@ func (s *Store) InsertMessageIfAbsent(m *StoredMessage, receipt *ReadReceipt) (b
 		recipient = m.RecipientID
 	}
 	res, err := tx.Exec(`INSERT INTO messages
-		(msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, votes, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.MsgID, m.ConvoType, m.ConvoKey, m.SenderID, recipient, m.Body, m.ReplyTo,
 		boolInt(m.IsFile), m.FileMeta, boolInt(m.IsEdited), boolInt(m.IsDeleted),
-		reactions, boolInt(m.AckRequired), acked, created)
+		reactions, boolInt(m.AckRequired), acked, m.Votes, created)
 	if err != nil {
 		return false, err
 	}
@@ -117,9 +117,10 @@ func (s *Store) InsertMessageIfAbsent(m *StoredMessage, receipt *ReadReceipt) (b
 		if upd == "" {
 			upd = created
 		}
-		if _, err := tx.Exec(`INSERT INTO read_receipts (user_id, msg_id, rmtype, updated_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT(user_id, msg_id, rmtype) DO UPDATE SET updated_at = excluded.updated_at`,
-			receipt.UserID, receipt.MsgID, receipt.RMType, upd); err != nil {
+		if _, err := tx.Exec(`INSERT INTO read_receipts (user_id, msg_id, rmtype, room_key, actor_uid, actor_name, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(user_id, msg_id, rmtype) DO UPDATE SET updated_at = excluded.updated_at,
+			room_key = excluded.room_key, actor_uid = excluded.actor_uid, actor_name = excluded.actor_name`,
+			receipt.UserID, receipt.MsgID, receipt.RMType, receipt.RoomKey, receipt.ActorUID, receipt.ActorName, upd); err != nil {
 			return false, err
 		}
 	}
@@ -535,23 +536,40 @@ func (s *Store) ListDmPins(userID int64, since string) ([]DmPin, error) {
 	return out, rows.Err()
 }
 
-// UpsertReadReceipt stores or refreshes a read/ack receipt row.
+// UpsertReadReceipt stores or refreshes a read/ack/delivered/star receipt row.
 func (s *Store) UpsertReadReceipt(r ReadReceipt) error {
 	if r.UpdatedAt == "" {
 		r.UpdatedAt = historyNowUTC()
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`INSERT INTO read_receipts (user_id, msg_id, rmtype, updated_at) VALUES (?, ?, ?, ?)
-		ON CONFLICT(user_id, msg_id, rmtype) DO UPDATE SET updated_at = excluded.updated_at`,
-		r.UserID, r.MsgID, r.RMType, r.UpdatedAt)
+	_, err := s.db.Exec(`INSERT INTO read_receipts (user_id, msg_id, rmtype, room_key, actor_uid, actor_name, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(user_id, msg_id, rmtype) DO UPDATE SET updated_at = excluded.updated_at,
+		room_key = excluded.room_key, actor_uid = excluded.actor_uid, actor_name = excluded.actor_name`,
+		r.UserID, r.MsgID, r.RMType, r.RoomKey, r.ActorUID, r.ActorName, r.UpdatedAt)
 	return err
+}
+
+// SetMessageVotes stores the latest vote tally string (vm attr) on a message.
+func (s *Store) SetMessageVotes(convoType, convoKey, msgID, votes string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`UPDATE messages SET votes = ? WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`,
+		votes, convoType, convoKey, msgID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // ListReadReceiptsSince lists a user's receipts, optionally only rows with
 // updated_at > since, ordered deterministically.
 func (s *Store) ListReadReceiptsSince(userID int64, since string) ([]ReadReceipt, error) {
-	query := `SELECT user_id, msg_id, rmtype, updated_at FROM read_receipts WHERE user_id = ?`
+	query := `SELECT user_id, msg_id, rmtype, room_key, actor_uid, actor_name, updated_at FROM read_receipts WHERE user_id = ?`
 	args := []any{userID}
 	if strings.TrimSpace(since) != "" {
 		query += ` AND updated_at > ?`
@@ -566,7 +584,7 @@ func (s *Store) ListReadReceiptsSince(userID int64, since string) ([]ReadReceipt
 	var out []ReadReceipt
 	for rows.Next() {
 		var r ReadReceipt
-		if err := rows.Scan(&r.UserID, &r.MsgID, &r.RMType, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.UserID, &r.MsgID, &r.RMType, &r.RoomKey, &r.ActorUID, &r.ActorName, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

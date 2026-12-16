@@ -475,6 +475,7 @@ func (c *Conn) sendPhotoZipOffer(self connSnapshot, kind, path string, size int6
 	fromJID := "streamer." + c.srv.cfg.Domain
 	toJID := self.fullJID
 	hash := fileHashToken(sid, fromJID, toJID)
+	r.RegisterHash(hash, zipOfferTTL, size)
 	offerID := "OM_" + randomHex(8)
 	now := time.Now()
 	off := &serverOffer{

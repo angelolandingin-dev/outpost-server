@@ -426,3 +426,153 @@ func TestNoTLSConfigSkipsTLSListener(t *testing.T) {
 		t.Fatalf("TLSPort = %d, want 0 when TLSConfig is nil", svc.TLSPort())
 	}
 }
+
+func TestRawTokenPlainPairing(t *testing.T) {
+	svc := startRelay(t, nil)
+	plainAddr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("raw-plain")
+	longToken := hash + "||" + strings.Repeat("meta", 70)
+	if len(longToken) <= 255 {
+		t.Fatalf("test token length %d, want >255", len(longToken))
+	}
+
+	raw, err := net.DialTimeout("tcp", plainAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw: %v", err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := raw.Write([]byte(longToken)); err != nil {
+		t.Fatalf("write raw token: %v", err)
+	}
+
+	sender := dialSocks(t, plainAddr)
+	sendConnect(t, sender, hash)
+	if rep, err := readSocksReply(sender); err != nil || rep != 0 {
+		t.Fatalf("socks sender reply rep=%d err=%v", rep, err)
+	}
+	_ = sender.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := sender.Write([]byte("from-socks")); err != nil {
+		t.Fatalf("socks write: %v", err)
+	}
+	buf := make([]byte, len("from-socks"))
+	if _, err := io.ReadFull(raw, buf); err != nil {
+		t.Fatalf("raw read: %v", err)
+	}
+	if string(buf) != "from-socks" {
+		t.Fatalf("raw received %q (stray SOCKS reply bytes?)", buf)
+	}
+	if _, err := raw.Write([]byte("from-raw")); err != nil {
+		t.Fatalf("raw write: %v", err)
+	}
+	buf2 := make([]byte, len("from-raw"))
+	if _, err := io.ReadFull(sender, buf2); err != nil {
+		t.Fatalf("socks read: %v", err)
+	}
+	if string(buf2) != "from-raw" {
+		t.Fatalf("socks received %q", buf2)
+	}
+}
+
+func TestRawTokenStartTLSPairing(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) {
+		cfg.TLSListen = "127.0.0.1:0"
+		cfg.TLSConfig = makeTestTLSConfig(t)
+	})
+	tlsAddr := fmt.Sprintf("127.0.0.1:%d", svc.TLSPort())
+	plainAddr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("raw-tls")
+	longToken := hash + "||" + strings.Repeat("z", 300)
+
+	raw, err := net.DialTimeout("tcp", tlsAddr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw tls: %v", err)
+	}
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := raw.Write([]byte(longToken)); err != nil {
+		_ = raw.Close()
+		t.Fatalf("write raw token: %v", err)
+	}
+	var banner []byte
+	one := make([]byte, 1)
+	for len(banner) < 16 {
+		n, err := raw.Read(one)
+		if err != nil {
+			_ = raw.Close()
+			t.Fatalf("read banner after %q: %v", banner, err)
+		}
+		banner = append(banner, one[:n]...)
+		if strings.HasSuffix(string(banner), "\n") {
+			break
+		}
+	}
+	if !strings.HasPrefix(string(banner), "OK") {
+		_ = raw.Close()
+		t.Fatalf("unexpected STARTTLS banner %q", banner)
+	}
+	tlsConn := tls.Client(raw, &tls.Config{InsecureSkipVerify: true})
+	defer tlsConn.Close()
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("starttls handshake: %v", err)
+	}
+	_ = tlsConn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	sender := dialSocks(t, plainAddr)
+	sendConnect(t, sender, hash)
+	if rep, err := readSocksReply(sender); err != nil || rep != 0 {
+		t.Fatalf("socks sender reply rep=%d err=%v", rep, err)
+	}
+	_ = sender.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := sender.Write([]byte("from-socks")); err != nil {
+		t.Fatalf("socks write: %v", err)
+	}
+	buf := make([]byte, len("from-socks"))
+	if _, err := io.ReadFull(tlsConn, buf); err != nil {
+		t.Fatalf("tls read: %v", err)
+	}
+	if string(buf) != "from-socks" {
+		t.Fatalf("tls received %q (stray SOCKS reply bytes?)", buf)
+	}
+	if _, err := tlsConn.Write([]byte("from-tls")); err != nil {
+		t.Fatalf("tls write: %v", err)
+	}
+	buf2 := make([]byte, len("from-tls"))
+	if _, err := io.ReadFull(sender, buf2); err != nil {
+		t.Fatalf("socks read: %v", err)
+	}
+	if string(buf2) != "from-tls" {
+		t.Fatalf("socks received %q", buf2)
+	}
+}
+
+func TestRequireRegisteredHash(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) {
+		cfg.RequireRegisteredHash = true
+	})
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("registered-only")
+
+	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := ClientConnect(c, hash); err == nil {
+		t.Fatal("unregistered hash was accepted")
+	}
+
+	if !svc.RegisterHash(hash, time.Minute, 1024) {
+		t.Fatal("RegisterHash rejected valid hash")
+	}
+	c1 := dialSocks(t, addr)
+	c2 := dialSocks(t, addr)
+	pairConns(t, c1, c2, hash, "||meta")
+	if _, err := c1.Write([]byte("ok")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(c2, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("read = %q err=%v", buf, err)
+	}
+}

@@ -31,7 +31,7 @@ var (
 const (
 	pbkdf2Iterations  = 600000
 	MaxOfflinePerUser = 5000
-	schemaVersion     = 4
+	schemaVersion     = 6
 )
 
 var dummySalt = []byte("outpost-dummy-salt-v2")
@@ -59,6 +59,18 @@ type OfflineMessage struct {
 	FromJID   string
 	Stanza    string
 	CreatedAt string
+}
+
+type OfflineFile struct {
+	OfferID   string
+	Seq       int64
+	TargetUID int64
+	Path      string
+	Size      int64
+	Hash      string
+	SID       string
+	CreatedAt string
+	ExpiresAt string
 }
 
 type Store struct {
@@ -367,6 +379,57 @@ func (s *Store) migrate() error {
 		cur = 4
 	}
 
+	if cur < 5 {
+		v5 := []string{
+			`CREATE TABLE IF NOT EXISTS offline_files (
+				offer_id TEXT PRIMARY KEY,
+				seq INTEGER NOT NULL DEFAULT 0,
+				target_uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				path TEXT NOT NULL,
+				size INTEGER NOT NULL,
+				hash TEXT NOT NULL,
+				sid TEXT NOT NULL,
+				created_at TEXT NOT NULL,
+				expires_at TEXT NOT NULL
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_offline_files_target ON offline_files(target_uid)`,
+			`CREATE INDEX IF NOT EXISTS idx_offline_files_expires ON offline_files(expires_at)`,
+		}
+		for _, q := range v5 {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 5`); err != nil {
+			return err
+		}
+		cur = 5
+	}
+
+	if cur < 6 {
+		alters := []struct{ table, column, ddl string }{
+			{"read_receipts", "room_key", `ALTER TABLE read_receipts ADD COLUMN room_key TEXT NOT NULL DEFAULT ''`},
+			{"read_receipts", "actor_uid", `ALTER TABLE read_receipts ADD COLUMN actor_uid INTEGER NOT NULL DEFAULT 0`},
+			{"read_receipts", "actor_name", `ALTER TABLE read_receipts ADD COLUMN actor_name TEXT NOT NULL DEFAULT ''`},
+			{"messages", "votes", `ALTER TABLE messages ADD COLUMN votes TEXT NOT NULL DEFAULT ''`},
+		}
+		for _, a := range alters {
+			has, err := s.hasColumn(a.table, a.column)
+			if err != nil {
+				return err
+			}
+			if !has {
+				if _, err := s.db.Exec(a.ddl); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 6`); err != nil {
+			return err
+		}
+		cur = 6
+	}
+
 	return nil
 }
 
@@ -618,6 +681,111 @@ func (s *Store) QueueOffline(toUser int64, fromJID, stanza string) error {
 	_, err := s.db.Exec(`INSERT INTO offline_messages (to_user, from_jid, stanza, created_at) VALUES (?, ?, ?, ?)`,
 		toUser, fromJID, stanza, time.Now().UTC().Format(time.RFC3339))
 	return err
+}
+
+// QueueOfflineFile atomically queues an offline SI offer stanza together with
+// the persisted record for its stored file payload. The message seq is kept on
+// the file record so expiry/removal can drop the matching queued stanza.
+func (s *Store) QueueOfflineFile(toUser int64, fromJID, stanza string, f OfflineFile) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM offline_messages WHERE to_user = ?`, toUser).Scan(&count); err != nil {
+		return err
+	}
+	if count >= MaxOfflinePerUser {
+		return ErrOfflineQueueFull
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := tx.Exec(`INSERT INTO offline_messages (to_user, from_jid, stanza, created_at) VALUES (?, ?, ?, ?)`,
+		toUser, fromJID, stanza, now)
+	if err != nil {
+		return err
+	}
+	seq, err := res.LastInsertId()
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO offline_files (offer_id, seq, target_uid, path, size, hash, sid, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		f.OfferID, seq, toUser, f.Path, f.Size, f.Hash, f.SID, f.CreatedAt, f.ExpiresAt); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListOfflineFiles returns every persisted offline file offer.
+func (s *Store) ListOfflineFiles() ([]OfflineFile, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	rows, err := s.db.Query(`SELECT offer_id, seq, target_uid, path, size, hash, sid, created_at, expires_at FROM offline_files ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OfflineFile
+	for rows.Next() {
+		var f OfflineFile
+		if err := rows.Scan(&f.OfferID, &f.Seq, &f.TargetUID, &f.Path, &f.Size, &f.Hash, &f.SID, &f.CreatedAt, &f.ExpiresAt); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// DeleteOfflineFile removes a persisted offline file record and its matching
+// queued offline stanza (if still queued). It returns the removed record when
+// one existed.
+func (s *Store) DeleteOfflineFile(offerID string) (OfflineFile, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return OfflineFile{}, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var f OfflineFile
+	err = tx.QueryRow(`SELECT offer_id, seq, target_uid, path, size, hash, sid, created_at, expires_at FROM offline_files WHERE offer_id = ?`, offerID).
+		Scan(&f.OfferID, &f.Seq, &f.TargetUID, &f.Path, &f.Size, &f.Hash, &f.SID, &f.CreatedAt, &f.ExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return OfflineFile{}, false, nil
+	}
+	if err != nil {
+		return OfflineFile{}, false, err
+	}
+	if _, err := tx.Exec(`DELETE FROM offline_files WHERE offer_id = ?`, offerID); err != nil {
+		return OfflineFile{}, false, err
+	}
+	if f.Seq > 0 {
+		if _, err := tx.Exec(`DELETE FROM offline_messages WHERE seq = ?`, f.Seq); err != nil {
+			return OfflineFile{}, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return OfflineFile{}, false, err
+	}
+	return f, true, nil
+}
+
+func (s *Store) OfflineFileBytesTotal() (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total int64
+	err := s.db.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM offline_files`).Scan(&total)
+	return total, err
+}
+
+func (s *Store) OfflineFileBytesForUser(targetUID int64) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var total int64
+	err := s.db.QueryRow(`SELECT COALESCE(SUM(size), 0) FROM offline_files WHERE target_uid = ?`, targetUID).Scan(&total)
+	return total, err
 }
 
 // ListOffline returns all queued stanzas for a user in FIFO order without deleting them.

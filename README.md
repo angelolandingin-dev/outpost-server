@@ -26,7 +26,7 @@ go run ./cmd/outpost-server adduser -login alice -password secret -name "Alice" 
 
 # 2. Start the server
 go run ./cmd/outpost-server serve
-# outpost-server 0.2.0 listening on 127.0.0.1:15121 (domain=a, tls=true, data=...)
+# outpost-server 0.3.0 listening on 127.0.0.1:15121 (domain=a, tls=true, data=...)
 
 # Or with overrides (global flags work before or after the subcommand)
 go run ./cmd/outpost-server serve -listen 127.0.0.1:15121 -data C:\outpost-data

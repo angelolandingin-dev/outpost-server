@@ -13,23 +13,6 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/xmlstream"
 )
 
-func offlineDirSizeBytes(dir string) int64 {
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0
-	}
-	var total int64
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if info, err := e.Info(); err == nil {
-			total += info.Size()
-		}
-	}
-	return total
-}
-
 // handleOfflineSIOffer accepts an SI offer for an offline DM recipient: the
 // sender receives an offline SI accept result and its subsequent bytestream IQ
 // is captured so the file bytes can be stored under <DataDir>/files.
@@ -50,7 +33,7 @@ func (s *Server) handleOfflineSIOffer(c *Conn, n, si *xmlstream.Node, self connS
 		c.replyFileIQError(n, targetBare, "service-unavailable", "cancel")
 		return true
 	}
-	if offlineDirSizeBytes(s.offlineFilesDir())+fileSize > offlineStorageQuota {
+	if !s.offlineQuotaAllows(targetUser.ID, fileSize) {
 		c.replyFileIQError(n, targetBare, "not-allowed", "cancel")
 		return true
 	}
@@ -124,6 +107,9 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 	if s.cfg.MaxFileBytes > 0 && cp.size > s.cfg.MaxFileBytes {
 		return
 	}
+	if !s.offlineQuotaAllows(cp.targetUID, cp.size) {
+		return
+	}
 	dir := s.offlineFilesDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
@@ -165,6 +151,7 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 		si := xmlstream.NewNS("si", nsSI, "id", cp.sid, "profile", nsFileTransfer)
 		offer.AddChild(si)
 	}
+	now := time.Now()
 	off := &serverOffer{
 		id:        offerID,
 		kind:      "offlineFile",
@@ -173,12 +160,28 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 		size:      cp.size,
 		hash:      cp.hash,
 		sid:       cp.sid,
-		createdAt: time.Now(),
-		expires:   time.Now().Add(offlineOfferTTL),
+		createdAt: now,
+		expires:   now.Add(offlineOfferTTL),
 	}
+	// Publish the in-memory offer before queueing so a recipient who connects
+	// immediately can still accept it.
 	s.filesState().addOffer(off)
 	s.offlineMu.Lock()
-	qerr := s.st.QueueOffline(cp.targetUID, cp.senderBare, offer.Serialize())
+	if !s.offlineQuotaAllows(cp.targetUID, cp.size) {
+		s.offlineMu.Unlock()
+		s.filesState().deleteOffer(offerID)
+		return
+	}
+	qerr := s.st.QueueOfflineFile(cp.targetUID, cp.senderBare, offer.Serialize(), store.OfflineFile{
+		OfferID:   offerID,
+		TargetUID: cp.targetUID,
+		Path:      path,
+		Size:      cp.size,
+		Hash:      cp.hash,
+		SID:       cp.sid,
+		CreatedAt: now.UTC().Format(time.RFC3339),
+		ExpiresAt: now.Add(offlineOfferTTL).UTC().Format(time.RFC3339),
+	})
 	s.offlineMu.Unlock()
 	if qerr != nil {
 		s.filesState().deleteOffer(offerID)
@@ -199,12 +202,17 @@ func (s *Server) startServerSend(c *Conn, self connSnapshot, off *serverOffer) {
 	if _, err := os.Stat(off.path); err != nil {
 		return
 	}
+	r.RegisterHash(off.hash, pendingRelayTTL, off.size)
 	fromJID := "streamer." + s.cfg.Domain
 	bsID := "bs_" + randomHex(8)
 	iq := xmlstream.New("iq", "type", "set", "id", bsID, "from", fromJID, "to", self.fullJID)
 	q := xmlstream.NewNS("query", nsByteStreams, "sid", off.sid)
 	q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
 		"jid", fromJID, "host", s.cfg.RelayHost(), "port", strconv.Itoa(r.PlainPort())))
+	if tp := r.TLSPort(); tp > 0 && s.getTLSConfig() != nil {
+		q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
+			"jid", fromJID, "host", s.cfg.RelayHost(), "port", strconv.Itoa(tp), "ssl", "1"))
+	}
 	iq.AddChild(q)
 	if err := c.writeNode(iq); err != nil {
 		removeFiles([]string{off.path})
