@@ -24,11 +24,16 @@ import (
 var programVersion = "0.2.0"
 
 var valueFlagsBeforeCmd = map[string]bool{
-	"config":   true,
-	"data":     true,
-	"listen":   true,
-	"tls-cert": true,
-	"tls-key":  true,
+	"config":           true,
+	"data":             true,
+	"listen":           true,
+	"tls-cert":         true,
+	"tls-key":          true,
+	"relay-listen":     true,
+	"relay-tls-listen": true,
+	"public-host":      true,
+	"max-file-bytes":   true,
+	"max-photo-bytes":  true,
 }
 
 // extractSubcommand finds the subcommand whether global flags appear before or
@@ -115,6 +120,12 @@ func cmdServe(args []string) error {
 	noTLS := fs.Bool("no-tls", false, "disable STARTTLS")
 	requireTLS := fs.Bool("require-tls", false, "require STARTTLS before SASL PLAIN even on loopback")
 	allowInsecureRemote := fs.Bool("allow-insecure-remote", false, "allow plaintext SASL PLAIN on non-loopback binds")
+	relayListen := fs.String("relay-listen", "", "plain file relay listen address (default 127.0.0.1:15135)")
+	relayTLSListen := fs.String("relay-tls-listen", "", "TLS file relay listen address (default 127.0.0.1:15122)")
+	publicHost := fs.String("public-host", "", "host advertised in streamhost/disco results (default derived from relay-listen)")
+	maxFileBytes := fs.Int64("max-file-bytes", 0, "max file transfer size in bytes (default 104857600)")
+	maxPhotoBytes := fs.Int64("max-photo-bytes", 0, "max profile/room photo size in bytes (default 5242880)")
+	noRelay := fs.Bool("no-relay", false, "disable the file relay listeners")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -143,6 +154,24 @@ func cmdServe(args []string) error {
 	if *allowInsecureRemote {
 		cfg.AllowInsecureRemote = true
 	}
+	if *relayListen != "" {
+		cfg.RelayListen = *relayListen
+	}
+	if *relayTLSListen != "" {
+		cfg.RelayTLSListen = *relayTLSListen
+	}
+	if *publicHost != "" {
+		cfg.PublicHost = *publicHost
+	}
+	if *maxFileBytes > 0 {
+		cfg.MaxFileBytes = *maxFileBytes
+	}
+	if *maxPhotoBytes > 0 {
+		cfg.MaxPhotoBytes = *maxPhotoBytes
+	}
+	if *noRelay {
+		cfg.NoRelay = true
+	}
 
 	if cfg.NoTLS && cfg.RequireTLS {
 		return errors.New("cannot combine -no-tls with -require-tls")
@@ -169,11 +198,17 @@ func cmdServe(args []string) error {
 	logger := log.New(os.Stdout, "", log.LstdFlags)
 	srv := server.New(cfg, st, logger)
 	srv.SetTLSConfig(tlsCfg)
-	logger.Printf("outpost-server %s listening on %s (domain=%s, tls=%v, data=%s)",
-		programVersion, ln.Addr(), cfg.Domain, tlsCfg != nil, cfg.ResolveDataDir())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if !cfg.NoRelay {
+		if err := srv.StartFileRelay(ctx); err != nil {
+			logger.Printf("warning: file relay disabled: %v", err)
+		}
+	}
+	logger.Printf("outpost-server %s listening on %s (domain=%s, tls=%v, data=%s)",
+		programVersion, ln.Addr(), cfg.Domain, tlsCfg != nil, cfg.ResolveDataDir())
+
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ctx, ln) }()
 	select {
