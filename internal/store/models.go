@@ -41,6 +41,7 @@ type StoredMessage struct {
 	ReactionsJSON string
 	AckRequired   bool
 	AckedByJSON   string
+	Votes         string
 	CreatedAt     string // UTC "2006-01-02 15:04:05"
 }
 
@@ -65,11 +66,14 @@ type DmPin struct {
 	UpdatedAt  string
 }
 
-// ReadReceipt is one persisted read/ack receipt row.
+// ReadReceipt is one persisted read/ack/delivered/star receipt row.
 type ReadReceipt struct {
 	UserID    int64
 	MsgID     string
-	RMType    string // "S", "R", "A", "GA"
+	RMType    string // "S", "R", "A", "GA", "DL", "SR"
+	RoomKey   string
+	ActorUID  int64
+	ActorName string
 	UpdatedAt string
 }
 

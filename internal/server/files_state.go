@@ -48,8 +48,75 @@ type pendingRelay struct {
 	senderSessionID string
 	senderFull      string
 	roomKey         string
+	roomSID         string
 	isRoom          bool
 	createdAt       time.Time
+}
+
+// roomTransfer tracks a server-buffered room file broadcast: one upload from
+// the sender is spooled to a blob that every accepting member downloads
+// independently through the persistent relay handler.
+type roomTransfer struct {
+	sid        string
+	offerID    string
+	hash       string
+	senderUID  int64
+	senderFull string
+	roomKey    string
+	roomBare   string
+	fileName   string
+	size       int64
+	createdAt  time.Time
+
+	mu            sync.Mutex
+	expires       time.Time
+	accepted      map[int64]bool
+	offered       map[int64]bool
+	uploadStarted bool
+	uploadDone    bool
+	blobPath      string
+}
+
+func (rt *roomTransfer) isExpired(now time.Time) bool {
+	if rt == nil {
+		return true
+	}
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	return !rt.expires.IsZero() && now.After(rt.expires)
+}
+
+func (rt *roomTransfer) markAccepted(uid int64) bool {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	if rt.accepted == nil {
+		rt.accepted = map[int64]bool{}
+	}
+	if rt.accepted[uid] {
+		return false
+	}
+	rt.accepted[uid] = true
+	return true
+}
+
+func (rt *roomTransfer) acceptedSnapshot() (uploadDone bool, blobPath string, uids []int64) {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	uids = make([]int64, 0, len(rt.accepted))
+	for uid := range rt.accepted {
+		uids = append(uids, uid)
+	}
+	return rt.uploadDone, rt.blobPath, uids
+}
+
+func (rt *roomTransfer) acceptedUIDSnapshot() []int64 {
+	rt.mu.Lock()
+	defer rt.mu.Unlock()
+	uids := make([]int64, 0, len(rt.accepted))
+	for uid := range rt.accepted {
+		uids = append(uids, uid)
+	}
+	return uids
 }
 
 // pendingUpload tracks an accepted profile/room photo SI upload until the
@@ -101,11 +168,12 @@ type serverOffer struct {
 }
 
 type fileState struct {
-	mu       sync.Mutex
-	relays   map[string]*pendingRelay
-	uploads  map[string]*pendingUpload
-	captures map[string]*offlineCapture
-	offers   map[string]*serverOffer
+	mu        sync.Mutex
+	relays    map[string]*pendingRelay
+	uploads   map[string]*pendingUpload
+	captures  map[string]*offlineCapture
+	offers    map[string]*serverOffer
+	roomXfers map[string]*roomTransfer
 }
 
 var serverFileStates sync.Map // *Server -> *fileState
@@ -115,17 +183,19 @@ func (s *Server) filesState() *fileState {
 		return v.(*fileState)
 	}
 	fresh := &fileState{
-		relays:   make(map[string]*pendingRelay),
-		uploads:  make(map[string]*pendingUpload),
-		captures: make(map[string]*offlineCapture),
-		offers:   make(map[string]*serverOffer),
+		relays:    make(map[string]*pendingRelay),
+		uploads:   make(map[string]*pendingUpload),
+		captures:  make(map[string]*offlineCapture),
+		offers:    make(map[string]*serverOffer),
+		roomXfers: make(map[string]*roomTransfer),
 	}
 	v, _ := serverFileStates.LoadOrStore(s, fresh)
 	return v.(*fileState)
 }
 
-func (st *fileState) cleanupLocked(now time.Time) []*serverOffer {
+func (st *fileState) cleanupLocked(now time.Time) ([]*serverOffer, []*roomTransfer) {
 	var expired []*serverOffer
+	var expiredRooms []*roomTransfer
 	for id, p := range st.relays {
 		if now.Sub(p.createdAt) > pendingRelayTTL {
 			delete(st.relays, id)
@@ -147,7 +217,13 @@ func (st *fileState) cleanupLocked(now time.Time) []*serverOffer {
 			expired = append(expired, o)
 		}
 	}
-	return expired
+	for sid, rt := range st.roomXfers {
+		if rt.isExpired(now) {
+			delete(st.roomXfers, sid)
+			expiredRooms = append(expiredRooms, rt)
+		}
+	}
+	return expired, expiredRooms
 }
 
 func removeFiles(paths []string) {
@@ -169,12 +245,67 @@ func (st *fileState) cleanupAll() {
 			paths = append(paths, o.path)
 		}
 	}
+	for _, rt := range st.roomXfers {
+		rt.mu.Lock()
+		if rt.blobPath != "" {
+			paths = append(paths, rt.blobPath)
+		}
+		rt.mu.Unlock()
+	}
 	st.relays = make(map[string]*pendingRelay)
 	st.uploads = make(map[string]*pendingUpload)
 	st.captures = make(map[string]*offlineCapture)
 	st.offers = make(map[string]*serverOffer)
+	st.roomXfers = make(map[string]*roomTransfer)
 	st.mu.Unlock()
 	removeFiles(paths)
+}
+
+func (st *fileState) addRoomTransfer(rt *roomTransfer) {
+	if rt == nil || strings.TrimSpace(rt.sid) == "" {
+		return
+	}
+	st.mu.Lock()
+	st.roomXfers[rt.sid] = rt
+	st.mu.Unlock()
+}
+
+func (st *fileState) roomTransferBySID(sid string) *roomTransfer {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return nil
+	}
+	st.mu.Lock()
+	rt := st.roomXfers[sid]
+	st.mu.Unlock()
+	return rt
+}
+
+func (st *fileState) roomTransferByOfferID(offerID string) *roomTransfer {
+	offerID = strings.TrimSpace(offerID)
+	if offerID == "" {
+		return nil
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, rt := range st.roomXfers {
+		if rt.offerID == offerID {
+			return rt
+		}
+	}
+	return nil
+}
+
+func (st *fileState) deleteRoomTransfer(sid string) *roomTransfer {
+	sid = strings.TrimSpace(sid)
+	if sid == "" {
+		return nil
+	}
+	st.mu.Lock()
+	rt := st.roomXfers[sid]
+	delete(st.roomXfers, sid)
+	st.mu.Unlock()
+	return rt
 }
 
 func (st *fileState) addRelay(pr *pendingRelay) {
@@ -373,10 +504,20 @@ func (s *Server) loadOfflineFileOffers() {
 func (s *Server) cleanupExpiredFiles() {
 	st := s.filesState()
 	st.mu.Lock()
-	expired := st.cleanupLocked(time.Now())
+	expired, expiredRooms := st.cleanupLocked(time.Now())
 	st.mu.Unlock()
 	for _, o := range expired {
 		s.discardServerOffer(o)
+	}
+	for _, rt := range expiredRooms {
+		rt.mu.Lock()
+		path := rt.blobPath
+		rt.mu.Unlock()
+		if r := s.FileRelay(); r != nil {
+			r.RemoveIncoming(rt.hash)
+			r.UnregisterHash(rt.hash)
+		}
+		removeFiles([]string{path})
 	}
 	s.sweepOrphanOfflineFiles(orphanOfflineGrace)
 }

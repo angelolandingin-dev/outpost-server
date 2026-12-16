@@ -360,17 +360,35 @@ func (s *Server) recordMessageEvent(self connSnapshot, n *xmlstream.Node, convoT
 				_, _ = st.SetMessageAckRequired(convoType, convoKey, id)
 			}
 		}
+		roomKeyForReceipt := ""
+		if convoType == "room" {
+			roomKeyForReceipt = convoKey
+		}
+		receiptFor := func(owner int64, id, rmtype string) *store.ReadReceipt {
+			if owner <= 0 || owner == uid || strings.TrimSpace(id) == "" {
+				return nil
+			}
+			return &store.ReadReceipt{
+				UserID:    owner,
+				MsgID:     id,
+				RMType:    rmtype,
+				RoomKey:   roomKeyForReceipt,
+				ActorUID:  uid,
+				ActorName: display,
+				UpdatedAt: now,
+			}
+		}
 		if xEv.Child("acknowledged") != nil {
 			if id := historyXEventID(xEv); id != "" {
 				row, _ := st.FindMessage(convoType, convoKey, id)
 				_, _ = st.AddMessageAck(convoType, convoKey, id, uid, display)
 				owner := historyOwnerForReceipt(convoType, row, recipientID)
-				if owner > 0 && owner != uid {
-					rmtype := "A"
-					if convoType == "room" {
-						rmtype = "GA"
-					}
-					_ = st.UpsertReadReceipt(store.ReadReceipt{UserID: owner, MsgID: id, RMType: rmtype, UpdatedAt: now})
+				rmtype := "A"
+				if convoType == "room" {
+					rmtype = "GA"
+				}
+				if r := receiptFor(owner, id, rmtype); r != nil {
+					_ = st.UpsertReadReceipt(*r)
 				}
 			}
 		}
@@ -383,13 +401,28 @@ func (s *Server) recordMessageEvent(self connSnapshot, n *xmlstream.Node, convoT
 					}
 					row, _ := st.FindMessage(convoType, convoKey, id)
 					owner := historyOwnerForReceipt(convoType, row, recipientID)
-					if owner > 0 && owner != uid {
-						_ = st.UpsertReadReceipt(store.ReadReceipt{UserID: owner, MsgID: id, RMType: "R", UpdatedAt: now})
+					if r := receiptFor(owner, id, "R"); r != nil {
+						_ = st.UpsertReadReceipt(*r)
 					}
 				}
 			}
 		}
-		// delivered/serverdelivered are transient; voted/vm are not persisted.
+		if xEv.Child("delivered") != nil || xEv.Child("serverdelivered") != nil {
+			if id := historyXEventID(xEv); id != "" {
+				row, _ := st.FindMessage(convoType, convoKey, id)
+				owner := historyOwnerForReceipt(convoType, row, recipientID)
+				if r := receiptFor(owner, id, "DL"); r != nil {
+					_ = st.UpsertReadReceipt(*r)
+				}
+			}
+		}
+		if xEv.Child("voted") != nil {
+			if id := historyXEventID(xEv); id != "" {
+				if vm := strings.TrimSpace(n.Get("vm")); vm != "" {
+					_, _ = st.SetMessageVotes(convoType, convoKey, id, vm)
+				}
+			}
+		}
 		if body == "" {
 			return
 		}
@@ -509,6 +542,15 @@ func (c *Conn) handleStarMessage(n *xmlstream.Node, self connSnapshot) {
 	if st != nil {
 		if !starred {
 			_ = st.DeleteStarredMessage(self.user.ID, msgID)
+			// SR sync entry lets the user's other sessions remove the star.
+			_ = st.UpsertReadReceipt(store.ReadReceipt{
+				UserID:    self.user.ID,
+				MsgID:     msgID,
+				RMType:    "SR",
+				ActorUID:  self.user.ID,
+				ActorName: historyDisplayName(self.user),
+				UpdatedAt: historyNowUTC(),
+			})
 		} else {
 			dt := historyNowUTC()
 			if rawDT := strings.TrimSpace(n.Get("dt")); rawDT != "" {
@@ -707,6 +749,9 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 			}
 			if row.IsFile {
 				msg.Set("file", "1")
+			}
+			if strings.TrimSpace(row.Votes) != "" {
+				msg.Set("vm", row.Votes)
 			}
 			b := xmlstream.New("body")
 			b.Text = row.Body
@@ -1039,7 +1084,18 @@ func historyBuildReceiptViews(st *store.Store, self connSnapshot, receipts []sto
 			}
 			v.table = historyMessageTable(msg)
 		}
-		actorUID, actorName := historyAckActors(msg)
+		if rk := strings.TrimSpace(r.RoomKey); rk != "" {
+			v.isRoom = true
+			v.groupKey = rk
+		}
+		if strings.EqualFold(strings.TrimSpace(r.RMType), "SR") {
+			v.isRoom = false
+			v.groupKey = ""
+		}
+		actorUID, actorName := r.ActorUID, strings.TrimSpace(r.ActorName)
+		if actorUID <= 0 {
+			actorUID, actorName = historyAckActors(msg)
+		}
 		if actorUID <= 0 {
 			actorUID = r.UserID
 		}

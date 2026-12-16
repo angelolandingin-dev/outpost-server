@@ -107,6 +107,9 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 	if s.cfg.MaxFileBytes > 0 && cp.size > s.cfg.MaxFileBytes {
 		return
 	}
+	if !s.offlineQuotaAllows(cp.targetUID, cp.size) {
+		return
+	}
 	dir := s.offlineFilesDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
@@ -199,12 +202,17 @@ func (s *Server) startServerSend(c *Conn, self connSnapshot, off *serverOffer) {
 	if _, err := os.Stat(off.path); err != nil {
 		return
 	}
+	r.RegisterHash(off.hash, pendingRelayTTL, off.size)
 	fromJID := "streamer." + s.cfg.Domain
 	bsID := "bs_" + randomHex(8)
 	iq := xmlstream.New("iq", "type", "set", "id", bsID, "from", fromJID, "to", self.fullJID)
 	q := xmlstream.NewNS("query", nsByteStreams, "sid", off.sid)
 	q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
 		"jid", fromJID, "host", s.cfg.RelayHost(), "port", strconv.Itoa(r.PlainPort())))
+	if tp := r.TLSPort(); tp > 0 && s.getTLSConfig() != nil {
+		q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
+			"jid", fromJID, "host", s.cfg.RelayHost(), "port", strconv.Itoa(tp), "ssl", "1"))
+	}
 	iq.AddChild(q)
 	if err := c.writeNode(iq); err != nil {
 		removeFiles([]string{off.path})

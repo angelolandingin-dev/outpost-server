@@ -441,88 +441,137 @@ func TestRoomSIFanoutMembershipAndResultRelay(t *testing.T) {
 	if err := st.PutRoomMemberRecord(store.RoomMember{RoomKey: roomKey, UserID: 2, Role: "M", IsActive: true, Notify: true}); err != nil {
 		t.Fatalf("member bob: %v", err)
 	}
-	if _, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass"); err != nil {
+	carolUser, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass")
+	if err != nil {
 		t.Fatalf("create carol: %v", err)
 	}
+	if err := st.PutRoomMemberRecord(store.RoomMember{RoomKey: roomKey, UserID: carolUser, Role: "M", IsActive: true, Notify: true}); err != nil {
+		t.Fatalf("member carol: %v", err)
+	}
+	daveUser, err := st.CreateUser(store.User{Username: "dave", DisplayName: "Dave"}, "dave-pass")
+	if err != nil {
+		t.Fatalf("create dave: %v", err)
+	}
+	_ = daveUser
 
 	alice, _ := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
 	bob, _ := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
 	carol, _ := loginFileClient(t, srv, addr, "carol", "carol-pass", "om", false)
+	dave, _ := loginFileClient(t, srv, addr, "dave", "dave-pass", "om", false)
 	hash := testSHA1Hex("si-room-hash")
+	data := []byte("room-fanout-data")
 
 	alice.send(fmt.Sprintf(
 		`<iq type='set' id='si_room_1' to='%s' from='1@a/om' hash='%s' chatroom='1' chatroomkey='%s'>`+
 			`<si xmlns='http://jabber.org/protocol/si' id='ft_room' profile='http://jabber.org/protocol/si/profile/file-transfer' chatroom='1' chatroomkey='%s'>`+
-			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='pic.jpg' size='10'/>`+
+			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='pic.jpg' size='%d'/>`+
 			`<feature xmlns='http://jabber.org/protocol/feature-neg'><x xmlns='jabber:x:data' type='form'>`+
 			`<field var='stream-method' type='list-single'><option><value>http://jabber.org/protocol/bytestreams</value></option></field>`+
 			`</x></feature></si></iq>`,
-		roomKey, hash, roomKey, roomKey,
+		roomKey, hash, roomKey, roomKey, len(data),
 	))
-	got := bob.readUntil("</iq>")
-	for _, want := range []string{
-		`type="set"`, `id="si_room_1"`, `from="team@conference.a/Alice"`, `to="2@a/om"`,
-		`hash="` + hash + `"`, `chatroom="1"`, `chatroomkey="team@conference.a"`,
-		`id="ft_room"`, `name="pic.jpg"`,
-	} {
-		if !strings.Contains(got, want) {
-			t.Fatalf("room SI fanout missing %q: %q", want, got)
+	// Sender gets an immediate accept; members get the offer.
+	res := readFileEmptyIQResult(alice, "si_room_1")
+	if !strings.Contains(res, `type="result"`) || !strings.Contains(res, `id="si_room_1"`) || !strings.Contains(res, `from="team@conference.a"`) {
+		t.Fatalf("room SI immediate result unexpected: %q", res)
+	}
+	for name, tc := range map[string]*testClient{"bob": bob, "carol": carol} {
+		wantTo := "2@a/om"
+		if name == "carol" {
+			wantTo = "3@a/om"
+		}
+		got := tc.readUntil("</iq>")
+		for _, want := range []string{
+			`type="set"`, `id="si_room_1"`, `from="team@conference.a/Alice"`, `to="` + wantTo + `"`,
+			`hash="` + hash + `"`, `chatroom="1"`, `chatroomkey="team@conference.a"`,
+			`id="ft_room"`, `name="pic.jpg"`,
+		} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s room SI offer missing %q: %q", name, want, got)
+			}
 		}
 	}
 
-	// Receiver accepts addressing the room occupant JID; server routes to the
-	// originating sender session via the pending relay record.
-	accept := fmt.Sprintf(
-		`<iq type='result' id='si_room_1' to='team@conference.a/Alice' from='2@a/om' hash='%s' chatroom='1'>`+
-			`<si xmlns='http://jabber.org/protocol/si' id='ft_room'>`+
-			`<feature xmlns='http://jabber.org/protocol/feature-neg'><x xmlns='jabber:x:data' type='submit'>`+
-			`<field var='stream-method'><value>http://jabber.org/protocol/bytestreams</value></field>`+
-			`</x></feature></si></iq>`,
-		hash,
-	)
-	dispatchFileResultSI(t, srv, 2, "2@a/om", accept)
-	res := alice.readUntil("</iq>")
-	for _, want := range []string{
-		`type="result"`, `id="si_room_1"`, `from="2@a/om"`, `to="1@a/om"`,
-		`chatroom="1"`, `id="ft_room"`,
-	} {
-		if !strings.Contains(res, want) {
-			t.Fatalf("room SI accept relay missing %q: %q", want, res)
-		}
+	// Both members accept; the server records acceptors and swallows accepts
+	// without forwarding duplicates to the sender.
+	for _, acc := range []struct {
+		uid int64
+		jid string
+	}{{2, "2@a/om"}, {carolUser, "3@a/om"}} {
+		accept := fmt.Sprintf(
+			`<iq type='result' id='si_room_1' to='team@conference.a/Alice' from='%s' hash='%s' chatroom='1'>`+
+				`<si xmlns='http://jabber.org/protocol/si' id='ft_room'>`+
+				`<feature xmlns='http://jabber.org/protocol/feature-neg'><x xmlns='jabber:x:data' type='submit'>`+
+				`<field var='stream-method'><value>http://jabber.org/protocol/bytestreams</value></field>`+
+				`</x></feature></si></iq>`,
+			acc.jid, hash,
+		)
+		dispatchFileResultSI(t, srv, acc.uid, acc.jid, accept)
 	}
 
-	// Non-member cannot send room SI offers.
-	carol.send(fmt.Sprintf(
+	// Non-member cannot send room SI offers or bytestream IQs.
+	dave.send(fmt.Sprintf(
 		`<iq type='set' id='si_room_bad' to='%s' chatroom='1' chatroomkey='%s'>`+
 			`<si xmlns='http://jabber.org/protocol/si' id='ft_bad' profile='http://jabber.org/protocol/si/profile/file-transfer'>`+
 			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='x.bin' size='1'/></si></iq>`,
 		roomKey, roomKey,
 	))
-	errResp := carol.readUntil("</iq>")
+	errResp := dave.readUntil("</iq>")
 	if !strings.Contains(errResp, `type="error"`) || !strings.Contains(errResp, `id="si_room_bad"`) || !strings.Contains(errResp, "forbidden") {
 		t.Fatalf("non-member room SI error unexpected: %q", errResp)
 	}
+	dave.send(fmt.Sprintf(`<iq type='set' id='bs_room_bad' to='%s'><query xmlns='http://jabber.org/protocol/bytestreams' sid='x'/></iq>`, roomKey))
+	bsErr := dave.readUntil("</iq>")
+	if !strings.Contains(bsErr, `type="error"`) || !strings.Contains(bsErr, `id="bs_room_bad"`) || !strings.Contains(bsErr, "forbidden") {
+		t.Fatalf("non-member room bytestream error unexpected: %q", bsErr)
+	}
 
-	// Room-addressed bytestream IQ fan-out and membership check.
+	// Sender uploads once; the server buffers the blob and pushes a bytestream
+	// offer to every accepting member.
 	alice.send(fmt.Sprintf(
 		`<iq type='set' id='bs_room_1' to='%s' chatroom='1' chatroomkey='%s'>`+
 			`<query xmlns='http://jabber.org/protocol/bytestreams' sid='ft_room'>`+
-			`<streamhost jid='streamer.a' host='127.0.0.1' port='1'/></query></iq>`,
-		roomKey, roomKey,
+			`<streamhost jid='streamer.a' host='127.0.0.1' port='%d'/></query></iq>`,
+		roomKey, roomKey, srv.FileRelay().PlainPort(),
 	))
-	bsGot := bob.readUntil("</iq>")
-	for _, want := range []string{
-		`type="set"`, `id="bs_room_1"`, `from="team@conference.a/Alice"`, `to="2@a/om"`,
-		`sid="ft_room"`, `<streamhost jid="streamer.a" host="127.0.0.1" port="1"/>`,
-	} {
-		if !strings.Contains(bsGot, want) {
-			t.Fatalf("room bytestream fanout missing %q: %q", want, bsGot)
-		}
+	bsRes := readFileEmptyIQResult(alice, "bs_room_1")
+	if !strings.Contains(bsRes, `type="result"`) || !strings.Contains(bsRes, `id="bs_room_1"`) {
+		t.Fatalf("room upload bytestream result unexpected: %q", bsRes)
 	}
-	carol.send(fmt.Sprintf(`<iq type='set' id='bs_room_bad' to='%s'><query xmlns='http://jabber.org/protocol/bytestreams' sid='x'/></iq>`, roomKey))
-	bsErr := carol.readUntil("</iq>")
-	if !strings.Contains(bsErr, `type="error"`) || !strings.Contains(bsErr, `id="bs_room_bad"`) || !strings.Contains(bsErr, "forbidden") {
-		t.Fatalf("non-member room bytestream error unexpected: %q", bsErr)
+	upConn := fileRelayTokenConn(t, srv.FileRelay().PlainPort(), hash)
+	if _, err := upConn.Write(data); err != nil {
+		_ = upConn.Close()
+		t.Fatalf("write room upload: %v", err)
+	}
+	_ = upConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.Copy(io.Discard, upConn)
+	_ = upConn.Close()
+
+	for _, acc := range []struct {
+		name string
+		jid  string
+		tc   *testClient
+	}{{"bob", "2@a/om", bob}, {"carol", "3@a/om", carol}} {
+		bsGot := acc.tc.readUntil("</iq>")
+		for _, want := range []string{
+			`type="set"`, `from="streamer.a"`, `to="` + acc.jid + `"`,
+			`sid="ft_room"`, `chatroom="1"`, `enc="0"`,
+			`<streamhost jid="streamer.a"`, `port="` + strconv.Itoa(srv.FileRelay().PlainPort()) + `"`,
+		} {
+			if !strings.Contains(bsGot, want) {
+				t.Fatalf("%s room bytestream offer missing %q: %q", acc.name, want, bsGot)
+			}
+		}
+		dlConn := fileRelayTokenConn(t, srv.FileRelay().PlainPort(), hash+"||"+acc.jid)
+		got := make([]byte, len(data))
+		if _, err := io.ReadFull(dlConn, got); err != nil {
+			_ = dlConn.Close()
+			t.Fatalf("%s read room file: %v", acc.name, err)
+		}
+		_ = dlConn.Close()
+		if !bytes.Equal(got, data) {
+			t.Fatalf("%s room file = %q, want %q", acc.name, got, data)
+		}
 	}
 }
 
@@ -1126,5 +1175,40 @@ func TestRoomPhotoUploadCmd114AndCmd115(t *testing.T) {
 	_ = rc.Close()
 	if !bytes.Equal(entryData, jpeg) {
 		t.Fatalf("room zip entry content mismatch (%d bytes)", len(entryData))
+	}
+}
+
+func TestRelayRejectsUnregisteredHash(t *testing.T) {
+	srv, addr, _ := startFileTestServer(t, nil)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, bobJID := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
+
+	raw, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.FileRelay().PlainPort())), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial relay: %v", err)
+	}
+	_ = raw.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := relay.ClientConnect(raw, testSHA1Hex("not-registered")); err == nil {
+		_ = raw.Close()
+		t.Fatal("relay accepted unregistered hash")
+	}
+	_ = raw.Close()
+
+	hash := testSHA1Hex("registered-dm-hash")
+	alice.send(fmt.Sprintf(
+		`<iq type='set' id='si_reg' to='%s' from='%s' hash='%s' messageid='m1'>`+
+			`<si xmlns='http://jabber.org/protocol/si' id='ft_reg' profile='http://jabber.org/protocol/si/profile/file-transfer'>`+
+			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='a.bin' size='4'/></si></iq>`,
+		bobJID, aliceJID, hash,
+	))
+	_ = bob.readUntil("</iq>")
+	reg, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(srv.FileRelay().PlainPort())), 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial relay: %v", err)
+	}
+	defer reg.Close()
+	_ = reg.SetDeadline(time.Now().Add(3 * time.Second))
+	if err := relay.ClientConnect(reg, hash); err != nil {
+		t.Fatalf("registered hash rejected: %v", err)
 	}
 }

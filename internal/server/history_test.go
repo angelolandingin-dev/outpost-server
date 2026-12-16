@@ -833,3 +833,100 @@ func TestHistoryRoomMessagePersistenceAndRoomSync(t *testing.T) {
 		t.Fatalf("chatroom cmd74 reply wrong: %q", out)
 	}
 }
+
+func TestHistoryDeliveredStarRemovedVotesAndRoomActorColumns(t *testing.T) {
+	srv, addr, st := startTestServer(t)
+	u1, err := st.GetUserByID(1)
+	if err != nil {
+		t.Fatalf("GetUserByID alice: %v", err)
+	}
+	u2, err := st.GetUserByID(2)
+	if err != nil {
+		t.Fatalf("GetUserByID bob: %v", err)
+	}
+	aliceSnap := connSnapshot{hasUser: true, user: *u1, bound: true, fullJID: "1@a/om", bareJID: "1@a", sessionID: "s1"}
+	bobSnap := connSnapshot{hasUser: true, user: *u2, bound: true, fullJID: "2@a/om", bareJID: "2@a", sessionID: "s2"}
+	parse := func(raw string) *xmlstream.Node {
+		t.Helper()
+		n, err := xmlstream.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return n
+	}
+
+	// Delivered receipt from Bob persists as DL for sender Alice with actor fields.
+	srv.recordDirectMessage(aliceSnap, parse(`<message type='chat' to='2@a' id='dm1'><body>hi</body></message>`), 2, "2@a")
+	srv.recordDirectMessage(bobSnap, parse(`<message from='2@a/om' to='1@a' type='chat'><x xmlns='jabber:x:event'><delivered/><id>dm1</id></x></message>`), 1, "1@a")
+	recs, _ := st.ListReadReceiptsSince(1, "")
+	foundDL := false
+	for _, r := range recs {
+		if r.MsgID == "dm1" && r.RMType == "DL" {
+			if r.ActorUID != 2 || r.ActorName != "Bob" {
+				t.Fatalf("DL receipt actor = %d %q, want 2 Bob", r.ActorUID, r.ActorName)
+			}
+			foundDL = true
+		}
+	}
+	if !foundDL {
+		t.Fatalf("DL receipt not stored: %+v", recs)
+	}
+
+	// Vote tally persists on the message and appears in history sync.
+	srv.recordDirectMessage(bobSnap, parse(`<message from='2@a/om' to='1@a' type='chat' vm='2:yes'><x xmlns='jabber:x:event'><voted/><id>dm1</id></x></message>`), 1, "1@a")
+	row, _ := st.FindMessage("dm", "1:2", "dm1")
+	if row == nil || row.Votes != "2:yes" {
+		t.Fatalf("stored votes = %+v, want 2:yes", row)
+	}
+	alice := histLogin(t, addr, "alice", "alice-pass", "om")
+	out := histSendDrain(t, alice, `<message type='custom' from='1@a/om' mt='15' synclog='1' mday='1'/>`)
+	if !strings.Contains(out, `vm="2:yes"`) || !strings.Contains(out, `id="dm1"`) {
+		t.Fatalf("history sync missing votes: %q", out)
+	}
+	out = histSendDrain(t, alice, `<message type='custom' mt='5' cmd='89' mid='DL|dm1' dt=''/>`)
+	if !strings.Contains(histBodyText(t, out), "DL|dm1") {
+		t.Fatalf("cmd89 missing DL entry: %q", out)
+	}
+
+	// Unstar writes SR so other sessions remove the star.
+	bob := histLogin(t, addr, "bob", "bob-pass", "om")
+	histSendDrain(t, bob, `<message type='star' from='2@a/om' to='1@a' id='dm1' mtype='R' dt='2026-12-16 10:00:00'><body>hi</body></message>`)
+	histSendDrain(t, bob, `<message type='star' from='2@a/om' to='1@a' id='dm1' dt='2026-12-16 10:00:00'><body></body></message>`)
+	bobRecs, _ := st.ListReadReceiptsSince(2, "")
+	foundSR := false
+	for _, r := range bobRecs {
+		if r.MsgID == "dm1" && r.RMType == "SR" {
+			foundSR = true
+		}
+	}
+	if !foundSR {
+		t.Fatalf("SR receipt not stored: %+v", bobRecs)
+	}
+	out = histSendDrain(t, bob, `<message type='custom' mt='5' cmd='89' mid='SR|dm1' dt=''/>`)
+	if !strings.Contains(histBodyText(t, out), "SR|dm1") {
+		t.Fatalf("cmd89 missing SR entry: %q", out)
+	}
+
+	// Room receipts persist room_key and actor columns.
+	const room = "room1@conference.a"
+	srv.recordRoomMessage(aliceSnap, parse(`<message type='groupchat' id='r1' to='room1@conference.a/Alice'><body>room hi</body></message>`), room)
+	srv.recordRoomMessage(bobSnap, parse(`<message type='groupchat' to='room1@conference.a/Bob'><x xmlns='jabber:x:event'><displayed/><id>r1</id></x></message>`), room)
+	recs, _ = st.ListReadReceiptsSince(1, "")
+	foundRoomR := false
+	for _, r := range recs {
+		if r.MsgID == "r1" && r.RMType == "R" {
+			if r.RoomKey != room || r.ActorUID != 2 || r.ActorName != "Bob" {
+				t.Fatalf("room R receipt columns = %+v", r)
+			}
+			foundRoomR = true
+		}
+	}
+	if !foundRoomR {
+		t.Fatalf("room R receipt not stored with actor columns: %+v", recs)
+	}
+	out = histSendDrain(t, alice, `<message type='custom' mt='5' cmd='89' mid='R|r1' chatroom='1' dt=''/>`)
+	body := histBodyText(t, out)
+	if !strings.Contains(body, "|r1|") || !strings.Contains(body, "|"+room+"|") || !strings.Contains(body, "|Bob") {
+		t.Fatalf("room cmd89 missing actor/room columns: %q", out)
+	}
+}

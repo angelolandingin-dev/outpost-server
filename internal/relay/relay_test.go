@@ -544,3 +544,35 @@ func TestRawTokenStartTLSPairing(t *testing.T) {
 		t.Fatalf("socks received %q", buf2)
 	}
 }
+
+func TestRequireRegisteredHash(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) {
+		cfg.RequireRegisteredHash = true
+	})
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("registered-only")
+
+	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := ClientConnect(c, hash); err == nil {
+		t.Fatal("unregistered hash was accepted")
+	}
+
+	if !svc.RegisterHash(hash, time.Minute, 1024) {
+		t.Fatal("RegisterHash rejected valid hash")
+	}
+	c1 := dialSocks(t, addr)
+	c2 := dialSocks(t, addr)
+	pairConns(t, c1, c2, hash, "||meta")
+	if _, err := c1.Write([]byte("ok")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 2)
+	if _, err := io.ReadFull(c2, buf); err != nil || string(buf) != "ok" {
+		t.Fatalf("read = %q err=%v", buf, err)
+	}
+}

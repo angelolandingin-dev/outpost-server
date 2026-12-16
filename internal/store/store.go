@@ -31,7 +31,7 @@ var (
 const (
 	pbkdf2Iterations  = 600000
 	MaxOfflinePerUser = 5000
-	schemaVersion     = 5
+	schemaVersion     = 6
 )
 
 var dummySalt = []byte("outpost-dummy-salt-v2")
@@ -404,6 +404,30 @@ func (s *Store) migrate() error {
 			return err
 		}
 		cur = 5
+	}
+
+	if cur < 6 {
+		alters := []struct{ table, column, ddl string }{
+			{"read_receipts", "room_key", `ALTER TABLE read_receipts ADD COLUMN room_key TEXT NOT NULL DEFAULT ''`},
+			{"read_receipts", "actor_uid", `ALTER TABLE read_receipts ADD COLUMN actor_uid INTEGER NOT NULL DEFAULT 0`},
+			{"read_receipts", "actor_name", `ALTER TABLE read_receipts ADD COLUMN actor_name TEXT NOT NULL DEFAULT ''`},
+			{"messages", "votes", `ALTER TABLE messages ADD COLUMN votes TEXT NOT NULL DEFAULT ''`},
+		}
+		for _, a := range alters {
+			has, err := s.hasColumn(a.table, a.column)
+			if err != nil {
+				return err
+			}
+			if !has {
+				if _, err := s.db.Exec(a.ddl); err != nil {
+					return err
+				}
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 6`); err != nil {
+			return err
+		}
+		cur = 6
 	}
 
 	return nil

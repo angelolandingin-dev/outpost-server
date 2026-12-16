@@ -22,11 +22,12 @@ func (s *Server) StartFileRelay(ctx context.Context) error {
 	}
 	s.loadOfflineFileOffers()
 	r, err := relay.New(relay.Config{
-		Listen:       s.cfg.RelayListen,
-		TLSListen:    s.cfg.RelayTLSListen,
-		TLSConfig:    s.getTLSConfig(),
-		MaxFileBytes: s.cfg.MaxFileBytes,
-		Log:          s.Log,
+		Listen:                s.cfg.RelayListen,
+		TLSListen:             s.cfg.RelayTLSListen,
+		TLSConfig:             s.getTLSConfig(),
+		MaxFileBytes:          s.cfg.MaxFileBytes,
+		RequireRegisteredHash: true,
+		Log:                   s.Log,
 	})
 	if err != nil {
 		return err
@@ -101,6 +102,14 @@ func (c *Conn) handleSIQ(n, si *xmlstream.Node) bool {
 			return true
 		}
 		if pr := st.relayByOffer(iqID); pr != nil {
+			if pr.isRoom {
+				if rt := st.roomTransferByOfferID(pr.offerID); rt != nil && typ == "result" {
+					if rt.markAccepted(self.user.ID) {
+						c.srv.maybePushRoomBytestream(self.user.ID, rt)
+					}
+				}
+				return true
+			}
 			if origin := c.srv.findRelayOrigin(pr); origin != nil {
 				clone := n.Clone()
 				clone.Set("type", typ)
@@ -261,6 +270,9 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 	}
 
 	offerID := strings.TrimSpace(n.Get("id"))
+	if r := c.srv.FileRelay(); r != nil {
+		r.RegisterHash(hash, pendingRelayTTL, fileSize)
+	}
 	if offerID != "" {
 		c.srv.filesState().addRelay(&pendingRelay{
 			offerID:         offerID,
@@ -307,23 +319,49 @@ func (c *Conn) relayRoomSIOffer(n, si *xmlstream.Node, self connSnapshot, roomBa
 		c.replyFileIQError(n, roomBare, "service-unavailable", "cancel")
 		return true
 	}
+	var fileSize int64
+	if fileNode != nil {
+		sz, szErr := parseFileSizeAttr(fileNode.Get("size"))
+		if szErr != nil || sz <= 0 {
+			c.replyFileIQError(n, roomBare, "not-acceptable", "cancel")
+			return true
+		}
+		fileSize = sz
+	}
+	if fileSize <= 0 {
+		c.replyFileIQError(n, roomBare, "not-acceptable", "cancel")
+		return true
+	}
+	if c.srv.cfg.MaxFileBytes > 0 && fileSize > c.srv.cfg.MaxFileBytes {
+		c.replyFileIQError(n, roomBare, "not-allowed", "cancel")
+		return true
+	}
 	offerID := strings.TrimSpace(n.Get("id"))
-	if offerID != "" {
-		c.srv.filesState().addRelay(&pendingRelay{
-			offerID:         offerID,
-			senderUID:       self.user.ID,
-			senderSessionID: self.sessionID,
-			senderFull:      self.fullJID,
-			roomKey:         roomKey,
-			isRoom:          true,
-			createdAt:       time.Now(),
-		})
+	fileName := ""
+	if fileNode != nil {
+		fileName = strings.TrimSpace(fileNode.Get("name"))
+	}
+	now := time.Now()
+	rt := &roomTransfer{
+		sid:        sid,
+		offerID:    offerID,
+		hash:       hash,
+		senderUID:  self.user.ID,
+		senderFull: self.fullJID,
+		roomKey:    roomKey,
+		roomBare:   roomBare,
+		fileName:   fileName,
+		size:       fileSize,
+		createdAt:  now,
+		expires:    now.Add(pendingRelayTTL),
+		accepted:   map[int64]bool{},
+		offered:    map[int64]bool{},
 	}
 	roomFrom := roomBare + "/" + fileDisplayNameOf(self)
 	delivered := false
 	for _, uid := range members {
 		for _, rc := range c.srv.connsOfReady(uid) {
-			if rc == c {
+			if rc == c || uid == self.user.ID {
 				continue
 			}
 			rcSnap := rc.snapshot()
@@ -349,15 +387,36 @@ func (c *Conn) relayRoomSIOffer(n, si *xmlstream.Node, self connSnapshot, roomBa
 			}
 			if err := rc.writeNode(clone); err == nil {
 				delivered = true
+				rt.mu.Lock()
+				rt.offered[uid] = true
+				rt.mu.Unlock()
 			}
 		}
 	}
 	if !delivered {
-		if offerID != "" {
-			c.srv.filesState().deleteRelay(offerID)
-		}
 		c.replyFileIQError(n, roomBare, "service-unavailable", "cancel")
+		return true
 	}
+	c.srv.filesState().addRoomTransfer(rt)
+	if offerID != "" {
+		c.srv.filesState().addRelay(&pendingRelay{
+			offerID:         offerID,
+			senderUID:       self.user.ID,
+			senderSessionID: self.sessionID,
+			senderFull:      self.fullJID,
+			roomKey:         roomKey,
+			roomSID:         sid,
+			isRoom:          true,
+			createdAt:       now,
+		})
+	}
+	if r := c.srv.FileRelay(); r != nil {
+		r.RegisterHash(hash, pendingRelayTTL, fileSize)
+	}
+	// Acknowledge the offer to the sender immediately; the server buffers the
+	// upload and fans the blob out to every accepting member independently.
+	res := xmlstream.New("iq", "type", "result", "id", n.Get("id"), "from", roomBare, "to", self.fullJID)
+	_ = c.writeNode(res)
 	return true
 }
 
@@ -399,6 +458,10 @@ func (c *Conn) handleByteStreamIQ(n, query *xmlstream.Node, typ string) bool {
 			if c.srv.handlePendingOfflineByStream(c, n, query, self) {
 				return true
 			}
+			if rt := c.srv.filesState().roomTransferBySID(sid); rt != nil && rt.senderUID == self.user.ID {
+				c.srv.beginRoomUpload(c, n, self, rt)
+				return true
+			}
 		}
 	}
 	if isServerTarget {
@@ -417,6 +480,14 @@ func (c *Conn) handleByteStreamIQ(n, query *xmlstream.Node, typ string) bool {
 				c.replyFileIQError(n, bare, "forbidden", "auth")
 			}
 			return true
+		}
+		if typ == "set" && query != nil {
+			if sid := strings.TrimSpace(query.Get("sid")); sid != "" {
+				if rt := c.srv.filesState().roomTransferBySID(sid); rt != nil && rt.senderUID == self.user.ID && rt.roomKey == roomKey {
+					c.srv.beginRoomUpload(c, n, self, rt)
+					return true
+				}
+			}
 		}
 		members, err := c.srv.st.ListActiveRoomMemberIDs(roomKey)
 		if err != nil {
