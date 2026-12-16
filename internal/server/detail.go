@@ -49,7 +49,7 @@ func loginDetail(cfg config.Config, u *store.User, deviceID string) string {
 	f[28] = "1"
 	f[29] = "0"
 	f[30] = "0"
-	f[31] = "0"
+	f[31] = "1" // saveLogOnServer: enables Phoenix server history sync
 	f[32] = "1"
 	f[33] = "0"
 	f[34] = "1"
