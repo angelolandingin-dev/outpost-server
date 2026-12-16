@@ -677,10 +677,13 @@ func TestSlowReaderDroppedWithoutStallingPeer(t *testing.T) {
 	bob.login("bob", "bob-pass", "om")
 	bob.send(`<presence><priority>5</priority></presence>`)
 	_ = alice.readUntil("</presence>")
+	if tc, ok := bob.nc.(*net.TCPConn); ok {
+		_ = tc.SetReadBuffer(4096)
+	}
 
-	// Send large messages exceeding Bob's TCP buffer + 256-slot outbound queue.
-	payload := strings.Repeat("Z", 8192)
-	for i := 0; i < 400; i++ {
+	// Send large messages exceeding Bob's TCP buffer (including Linux loopback) + 256-slot outbound queue.
+	payload := strings.Repeat("Z", 32768)
+	for i := 0; i < 450; i++ {
 		alice.send(fmt.Sprintf(`<message to='2@a' type='chat' id='flood_%d'><body>%s</body></message>`, i, payload))
 	}
 	// Alice's connection must remain responsive and answer ping promptly.
