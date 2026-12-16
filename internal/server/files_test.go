@@ -656,6 +656,213 @@ func TestOfflineFileStoredAndDelivered(t *testing.T) {
 	}
 }
 
+func offlineSIOfferXML(offerID, aliceJID, hash, sid, name string, size int) string {
+	return fmt.Sprintf(
+		`<iq type='set' id='%s' to='2@a/om' from='%s' hash='%s' messageid='m_%s' dt='2026-01-01 00:00:00'>`+
+			`<si xmlns='http://jabber.org/protocol/si' id='%s' profile='http://jabber.org/protocol/si/profile/file-transfer' messageid='m_%s'>`+
+			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='%s' orgname='%s' size='%d'><range/></file>`+
+			`<feature xmlns='http://jabber.org/protocol/feature-neg'><x xmlns='jabber:x:data' type='form'>`+
+			`<field var='stream-method' type='list-single'><option><value>http://jabber.org/protocol/bytestreams</value></option></field>`+
+			`</x></feature></si></iq>`,
+		offerID, aliceJID, hash, sid, sid, sid, name, name, size,
+	)
+}
+
+// sendOfflineUpload runs the full offline SI offer -> accept -> bytestream ->
+// relay upload flow and waits for the server to store and queue the offer.
+func sendOfflineUpload(t *testing.T, srv *Server, alice *testClient, aliceJID, sid, hash, name string, data []byte) {
+	t.Helper()
+	alice.send(offlineSIOfferXML("si_"+sid, aliceJID, hash, sid, name, len(data)))
+	acc := alice.readUntil("</iq>")
+	if !strings.Contains(acc, `type="result"`) || !strings.Contains(acc, `offline="true"`) {
+		t.Fatalf("offline SI accept unexpected: %q", acc)
+	}
+	bsID := "bs_" + sid
+	alice.send(fmt.Sprintf(
+		`<iq type='set' id='%s' to='2@a/om' from='%s' enc='0' offline='true'>`+
+			`<query xmlns='http://jabber.org/protocol/bytestreams' sid='%s'>`+
+			`<streamhost jid='streamer.a' host='127.0.0.1' port='%d'/></query></iq>`,
+		bsID, aliceJID, sid, srv.FileRelay().PlainPort(),
+	))
+	bsRes := readFileEmptyIQResult(alice, bsID)
+	if !strings.Contains(bsRes, `type="result"`) {
+		t.Fatalf("offline bytestream result unexpected: %q", bsRes)
+	}
+	upConn := fileRelayTokenConn(t, srv.FileRelay().PlainPort(), hash)
+	if _, err := upConn.Write(data); err != nil {
+		_ = upConn.Close()
+		t.Fatalf("write offline upload: %v", err)
+	}
+	_ = upConn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.Copy(io.Discard, upConn)
+	_ = upConn.Close()
+}
+
+func startRawTestServer(t *testing.T, dir string, st *store.Store) (*Server, string, context.CancelFunc) {
+	t.Helper()
+	cfg := config.Default()
+	cfg.Listen = "127.0.0.1:0"
+	cfg.DataDir = dir
+	cfg.RelayListen = "127.0.0.1:0"
+	cfg.RelayTLSListen = "127.0.0.1:0"
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	srv := New(cfg, st, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { _ = srv.Serve(ctx, ln) }()
+	if err := srv.StartFileRelay(ctx); err != nil {
+		cancel()
+		t.Fatalf("StartFileRelay: %v", err)
+	}
+	return srv, ln.Addr().String(), cancel
+}
+
+func TestOfflineFilePersistsAcrossRestartAndSweepsOrphans(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "test.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	for _, u := range []string{"alice", "bob"} {
+		display := strings.ToUpper(u[:1]) + u[1:]
+		if _, err := st.CreateUser(store.User{Username: u, DisplayName: display}, u+"-pass"); err != nil {
+			t.Fatalf("create %s: %v", u, err)
+		}
+	}
+
+	srv1, addr1, cancel1 := startRawTestServer(t, dir, st)
+	alice, aliceJID := loginFileClient(t, srv1, addr1, "alice", "alice-pass", "om", false)
+	data := []byte("persisted-offline-data")
+	hash := testSHA1Hex("ft_persist" + aliceJID + "2@a/om")
+	sendOfflineUpload(t, srv1, alice, aliceJID, "ft_persist", hash, "persist.txt", data)
+
+	rows, err := st.ListOfflineFiles()
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("ListOfflineFiles = %d rows, err=%v", len(rows), err)
+	}
+	storedPath := rows[0].Path
+	if _, err := os.Stat(storedPath); err != nil {
+		t.Fatalf("stored offline file missing: %v", err)
+	}
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	if err := srv1.Shutdown(shutCtx); err != nil {
+		t.Fatalf("shutdown server 1: %v", err)
+	}
+	shutCancel()
+	cancel1()
+	if _, err := os.Stat(storedPath); err != nil {
+		t.Fatalf("clean shutdown removed stored offline file: %v", err)
+	}
+	orphan := filepath.Join(filepath.Dir(storedPath), "orphan.bin")
+	if err := os.WriteFile(orphan, []byte("orphan"), 0o600); err != nil {
+		t.Fatalf("write orphan: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("close store 1: %v", err)
+	}
+
+	st2, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen store: %v", err)
+	}
+	srv2, addr2, cancel2 := startRawTestServer(t, dir, st2)
+	t.Cleanup(func() {
+		cancel2()
+		ctx, c := context.WithTimeout(context.Background(), 3*time.Second)
+		defer c()
+		_ = srv2.Shutdown(ctx)
+		_ = st2.Close()
+	})
+	if _, err := os.Stat(orphan); !os.IsNotExist(err) {
+		t.Fatalf("orphan file not swept on startup: err=%v", err)
+	}
+	if _, err := os.Stat(storedPath); err != nil {
+		t.Fatalf("persisted file missing after restart: %v", err)
+	}
+
+	bob, _ := loginFileClient(t, srv2, addr2, "bob", "bob-pass", "om", false)
+	offerXML := bob.readUntil("</iq>")
+	for _, want := range []string{`type="set"`, `offline="true"`, `hash="` + hash + `"`, `id="ft_persist"`, `name="persist.txt"`} {
+		if !strings.Contains(offerXML, want) {
+			t.Fatalf("offline offer after restart missing %q: %q", want, offerXML)
+		}
+	}
+	offerNode := parseFileTestNode(t, offerXML)
+	offerID := offerNode.Get("id")
+	sidNode := offerNode.Child("si")
+	if offerID == "" || sidNode == nil {
+		t.Fatalf("offline offer missing id/si: %q", offerXML)
+	}
+	accept := fmt.Sprintf(
+		`<iq id='%s' to='1@a' type='result' offline='true'>`+
+			`<si xmlns='http://jabber.org/protocol/si' id='%s'>`+
+			`<feature xmlns='http://jabber.org/protocol/feature-neg'><x xmlns='jabber:x:data' type='submit'>`+
+			`<field var='stream-method'><value>http://jabber.org/protocol/bytestreams</value></field>`+
+			`</x></feature></si></iq>`,
+		offerID, sidNode.Get("id"),
+	)
+	dispatchFileResultSI(t, srv2, 2, "2@a/om", accept)
+	_ = bob.readUntil("</iq>") // bytestream offer
+
+	dlConn := fileRelayTokenConn(t, srv2.FileRelay().PlainPort(), hash+"||2@a")
+	got := make([]byte, len(data))
+	if _, err := io.ReadFull(dlConn, got); err != nil {
+		_ = dlConn.Close()
+		t.Fatalf("read offline file after restart: %v", err)
+	}
+	_ = dlConn.Close()
+	if !bytes.Equal(got, data) {
+		t.Fatalf("downloaded offline file = %q, want %q", got, data)
+	}
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		left, _ := st2.ListOfflineFiles()
+		_, statErr := os.Stat(storedPath)
+		if len(left) == 0 && os.IsNotExist(statErr) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("offline record/file not cleaned after delivery: rows=%d statErr=%v", len(left), statErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+func TestOfflineFilePerUserQuota(t *testing.T) {
+	oldQuota := offlineUserStorageQuota
+	offlineUserStorageQuota = 16
+	defer func() { offlineUserStorageQuota = oldQuota }()
+
+	srv, addr, st := startFileTestServer(t, nil)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	data := []byte("0123456789ab") // 12 bytes
+	hash := testSHA1Hex("ft_quota" + aliceJID + "2@a/om")
+	sendOfflineUpload(t, srv, alice, aliceJID, "ft_quota", hash, "q.txt", data)
+	if total, err := st.OfflineFileBytesForUser(2); err != nil || total != int64(len(data)) {
+		t.Fatalf("OfflineFileBytesForUser = %d, err=%v", total, err)
+	}
+
+	// 12 + 8 exceeds the 16-byte per-user cap.
+	alice.send(offlineSIOfferXML("si_quota_big", aliceJID, testSHA1Hex("hash-big"), "ft_big", "big.txt", 8))
+	errXML := alice.readUntil("</iq>")
+	for _, want := range []string{`type="error"`, `id="si_quota_big"`, `not-allowed`} {
+		if !strings.Contains(errXML, want) {
+			t.Fatalf("quota error missing %q: %q", want, errXML)
+		}
+	}
+	// 12 + 4 fits exactly.
+	alice.send(offlineSIOfferXML("si_quota_fit", aliceJID, testSHA1Hex("hash-fit"), "ft_fit", "fit.txt", 4))
+	acc := alice.readUntil("</iq>")
+	if !strings.Contains(acc, `type="result"`) || !strings.Contains(acc, `id="si_quota_fit"`) {
+		t.Fatalf("fit offer unexpected: %q", acc)
+	}
+}
+
 func TestProfilePhotoUploadValidationAndCmd102(t *testing.T) {
 	srv, addr, st := startFileTestServer(t, func(cfg *config.Config) {
 		cfg.MaxPhotoBytes = 1024

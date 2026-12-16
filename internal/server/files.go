@@ -20,6 +20,7 @@ func (s *Server) StartFileRelay(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	s.loadOfflineFileOffers()
 	r, err := relay.New(relay.Config{
 		Listen:       s.cfg.RelayListen,
 		TLSListen:    s.cfg.RelayTLSListen,
@@ -50,7 +51,7 @@ func (s *Server) StartFileRelay(ctx context.Context) error {
 			case <-r.Done():
 				return
 			case <-ticker.C:
-				s.filesState().cleanup()
+				s.cleanupExpiredFiles()
 			}
 		}
 	}()
@@ -92,9 +93,10 @@ func (c *Conn) handleSIQ(n, si *xmlstream.Node) bool {
 		iqID := strings.TrimSpace(n.Get("id"))
 		if off := st.takeOfferFor(iqID, self.user.ID); off != nil {
 			if typ == "error" || si == nil {
-				removeFiles([]string{off.path})
+				c.srv.discardServerOffer(off)
 				return true
 			}
+			c.srv.forgetOfflineOfferRecord(off)
 			c.srv.startServerSend(c, self, off)
 			return true
 		}
