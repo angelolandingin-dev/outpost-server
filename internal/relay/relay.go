@@ -333,9 +333,8 @@ func (s *Service) serveConn(c net.Conn) {
 		}
 		delete(s.pending, hash)
 		s.pairs++
-		// Send while holding mu so the first waiter observes either the
-		// pending entry or the delivered peer, never a missing entry with an
-		// empty channel.
+		// The first connection already received its SOCKS success reply when
+		// it became pending; only the second gets its reply in runPair.
 		select {
 		case p.result <- c:
 		default:
@@ -358,6 +357,28 @@ func (s *Service) serveConn(c net.Conn) {
 	}
 	p := &pendingConn{hash: hash, conn: c, result: make(chan net.Conn, 1)}
 	s.pending[hash] = p
+	// Send the SOCKS5 CONNECT success reply immediately, before the peer
+	// connects. Receivers need it to send <streamhost-used/> to the
+	// initiator; the initiator only dials the relay after that arrives.
+	// Waiting for the partner first would deadlock every transfer.
+	_ = c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
+	if err := writeFull(c, socksSuccess); err != nil {
+		if cur, ok := s.pending[hash]; ok && cur == p {
+			delete(s.pending, hash)
+		}
+		s.mu.Unlock()
+		s.closeConn(c)
+		return
+	}
+	// A second connection for the same hash may already have arrived and
+	// delivered itself while we were writing the reply.
+	select {
+	case peer := <-p.result:
+		s.mu.Unlock()
+		s.runPair(c, peer)
+		return
+	default:
+	}
 	s.mu.Unlock()
 
 	timer := time.NewTimer(s.cfg.PairTTL)
@@ -371,7 +392,6 @@ func (s *Service) serveConn(c net.Conn) {
 		if cur, ok := s.pending[hash]; ok && cur == p {
 			delete(s.pending, hash)
 			s.mu.Unlock()
-			s.sendFailure(c)
 			s.closeConn(c)
 			return
 		}
@@ -396,6 +416,10 @@ func (s *Service) serveConn(c net.Conn) {
 	}
 }
 
+// runPair joins the pending first connection (a, which has already received
+// its SOCKS5 success reply) with the second connection (b). Only b still
+// needs the success reply; writing one to a again would inject stray bytes
+// into the file stream.
 func (s *Service) runPair(a, b net.Conn) {
 	defer func() {
 		s.mu.Lock()
@@ -404,12 +428,6 @@ func (s *Service) runPair(a, b net.Conn) {
 		}
 		s.mu.Unlock()
 	}()
-	_ = a.SetWriteDeadline(time.Now().Add(handshakeTimeout))
-	if err := writeFull(a, socksSuccess); err != nil {
-		s.closeConn(a)
-		s.closeConn(b)
-		return
-	}
 	_ = b.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	if err := writeFull(b, socksSuccess); err != nil {
 		s.closeConn(a)

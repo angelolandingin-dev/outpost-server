@@ -217,20 +217,14 @@ func TestPairingTTLExpiry(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
 	c1 := dialSocks(t, addr)
 	sendConnect(t, c1, testHash("lonely"))
-	start := time.Now()
 	rep, err := readSocksReply(c1)
-	if err != nil {
-		t.Fatalf("read expiry reply: %v", err)
+	if err != nil || rep != 0 {
+		t.Fatalf("first connection should get an immediate SOCKS success reply: rep=%d err=%v", rep, err)
 	}
-	if rep == 0 {
-		t.Fatal("expected failure reply on pairing TTL expiry")
-	}
-	if time.Since(start) < 80*time.Millisecond {
-		t.Fatalf("failure came too early: %v", time.Since(start))
-	}
+	// With no partner the pending connection is closed when the TTL elapses.
 	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
 	if _, err := c1.Read(make([]byte, 1)); err == nil {
-		t.Fatal("expected pending conn to be closed after expiry")
+		t.Fatal("expected pending conn to be closed after pairing TTL")
 	}
 }
 
@@ -359,6 +353,9 @@ func TestCloseUnblocksPendingAndActive(t *testing.T) {
 	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
 	c1 := dialSocks(t, addr)
 	sendConnect(t, c1, testHash("close-pending"))
+	if rep, err := readSocksReply(c1); err != nil || rep != 0 {
+		t.Fatalf("pending conn should get immediate success reply: rep=%d err=%v", rep, err)
+	}
 	time.Sleep(20 * time.Millisecond)
 	svc.Close()
 	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
