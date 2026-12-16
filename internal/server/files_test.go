@@ -45,7 +45,7 @@ func startFileTestServer(t *testing.T, mutate func(*config.Config)) (*Server, st
 	return srv, addr, st
 }
 
-func loginFileClient(t *testing.T, addr, user, pass, resource string, available bool) (*testClient, string) {
+func loginFileClient(t *testing.T, srv *Server, addr, user, pass, resource string, available bool) (*testClient, string) {
 	t.Helper()
 	tc := dialClient(t, addr)
 	jid := tc.login(user, pass, resource)
@@ -54,7 +54,21 @@ func loginFileClient(t *testing.T, addr, user, pass, resource string, available 
 	} else {
 		tc.send(`<presence type='invisible'/>`)
 	}
-	return tc, jid
+	// Wait for the server to finish processing the presence stanza (offline
+	// replay + ready flag) without consuming anything from the client stream.
+	uid := numericUserID(bareOf(jid))
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		for _, rc := range srv.connsOfReady(uid) {
+			if rc.snapshot().fullJID == jid {
+				return tc, jid
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("connection %s never became ready", jid)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
 }
 
 func testSHA1Hex(s string) string {
@@ -204,7 +218,7 @@ func TestFileDiscoAndStreamHostDiscovery(t *testing.T) {
 		t.Fatalf("relay ports were not ephemeral: plain=%d tls=%d", plainPort, tlsPort)
 	}
 
-	alice, _ := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
+	alice, _ := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
 
 	alice.send(`<iq type='get' id='di_1' to='a'><query xmlns='http://jabber.org/protocol/disco#items'/></iq>`)
 	di := alice.readUntil("</iq>")
@@ -259,7 +273,7 @@ func TestStreamHostWithoutTLSListener(t *testing.T) {
 	if srv.FileRelay().TLSPort() != 0 {
 		t.Fatalf("TLSPort = %d, want 0 when NoTLS", srv.FileRelay().TLSPort())
 	}
-	alice, _ := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
+	alice, _ := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
 	alice.send(`<iq type='get' id='bsq_nt' to='streamer.a'><query xmlns='http://jabber.org/protocol/bytestreams'/></iq>`)
 	bs := alice.readUntil("</iq>")
 	if strings.Contains(bs, "ssl=") {
@@ -272,9 +286,9 @@ func TestStreamHostWithoutTLSListener(t *testing.T) {
 }
 
 func TestByteStreamIQRelayBetweenUsers(t *testing.T) {
-	_, addr, _ := startFileTestServer(t, nil)
-	alice, aliceJID := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
-	bob, bobJID := loginFileClient(t, addr, "bob", "bob-pass", "om", false)
+	srv, addr, _ := startFileTestServer(t, nil)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, bobJID := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
 	if aliceJID != "1@a/om" || bobJID != "2@a/om" {
 		t.Fatalf("unexpected jids alice=%s bob=%s", aliceJID, bobJID)
 	}
@@ -320,8 +334,8 @@ func TestByteStreamIQRelayBetweenUsers(t *testing.T) {
 
 func TestSIOfferAcceptAndDeclineRelay(t *testing.T) {
 	srv, addr, _ := startFileTestServer(t, nil)
-	alice, aliceJID := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
-	bob, bobJID := loginFileClient(t, addr, "bob", "bob-pass", "om", false)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, bobJID := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
 	hash := testSHA1Hex("si-dm-hash")
 
 	offerFor := func(offerID string) string {
@@ -384,9 +398,9 @@ func TestSIOfferAcceptAndDeclineRelay(t *testing.T) {
 }
 
 func TestSIResultRelayedOverNetwork(t *testing.T) {
-	_, addr, _ := startFileTestServer(t, nil)
-	alice, aliceJID := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
-	bob, bobJID := loginFileClient(t, addr, "bob", "bob-pass", "om", false)
+	srv, addr, _ := startFileTestServer(t, nil)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, bobJID := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
 	hash := testSHA1Hex("si-net-hash")
 	alice.send(fmt.Sprintf(
 		`<iq type='set' id='si_net_1' to='%s' from='%s' hash='%s'>`+
@@ -431,9 +445,9 @@ func TestRoomSIFanoutMembershipAndResultRelay(t *testing.T) {
 		t.Fatalf("create carol: %v", err)
 	}
 
-	alice, _ := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
-	bob, _ := loginFileClient(t, addr, "bob", "bob-pass", "om", false)
-	carol, _ := loginFileClient(t, addr, "carol", "carol-pass", "om", false)
+	alice, _ := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, _ := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
+	carol, _ := loginFileClient(t, srv, addr, "carol", "carol-pass", "om", false)
 	hash := testSHA1Hex("si-room-hash")
 
 	alice.send(fmt.Sprintf(
@@ -514,7 +528,7 @@ func TestRoomSIFanoutMembershipAndResultRelay(t *testing.T) {
 
 func TestOfflineFileStoredAndDelivered(t *testing.T) {
 	srv, addr, _ := startFileTestServer(t, nil)
-	alice, aliceJID := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
 	data := []byte("offline-data")
 	hash := testSHA1Hex("ft_off" + aliceJID + "2@a/om")
 
@@ -574,7 +588,7 @@ func TestOfflineFileStoredAndDelivered(t *testing.T) {
 	}
 
 	// Bob logs in later and receives the queued offline SI offer on presence.
-	bob, _ := loginFileClient(t, addr, "bob", "bob-pass", "om", false)
+	bob, _ := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
 	offerXML := bob.readUntil("</iq>")
 	for _, want := range []string{
 		`type="set"`, `from="1@a"`, `offline="true"`, `hash="` + hash + `"`,
@@ -646,8 +660,8 @@ func TestProfilePhotoUploadValidationAndCmd102(t *testing.T) {
 	srv, addr, st := startFileTestServer(t, func(cfg *config.Config) {
 		cfg.MaxPhotoBytes = 1024
 	})
-	alice, aliceJID := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
-	bob, _ := loginFileClient(t, addr, "bob", "bob-pass", "om", true)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, _ := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", true)
 	dataDir := srv.Config().ResolveDataDir()
 
 	// Oversize photo offer rejected before any bytes transfer.
@@ -803,9 +817,9 @@ func TestRoomPhotoUploadCmd114AndCmd115(t *testing.T) {
 	if _, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass"); err != nil {
 		t.Fatalf("create carol: %v", err)
 	}
-	alice, aliceJID := loginFileClient(t, addr, "alice", "alice-pass", "om", false)
-	bob, bobJID := loginFileClient(t, addr, "bob", "bob-pass", "om", false)
-	carol, _ := loginFileClient(t, addr, "carol", "carol-pass", "om", false)
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, bobJID := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
+	carol, _ := loginFileClient(t, srv, addr, "carol", "carol-pass", "om", false)
 	dataDir := srv.Config().ResolveDataDir()
 
 	jpeg := append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, bytes.Repeat([]byte{0x24}, 40)...)

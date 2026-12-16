@@ -7,9 +7,6 @@ import (
 	"time"
 )
 
-// ErrRoomNotFound is returned when a room key does not exist in rooms.
-var ErrRoomNotFound = errors.New("room not found")
-
 // PutRoomRecord inserts or replaces a room row. It exists so file/photo and
 // room tests (or seed tools) can create rooms without depending on the MUC
 // handler package.
@@ -50,25 +47,6 @@ func fileBoolInt(v bool) int {
 		return 1
 	}
 	return 0
-}
-
-// GetRoom looks up a room by canonical bare room JID (case-insensitive).
-func (s *Store) GetRoom(roomKey string) (*Room, error) {
-	row := s.db.QueryRow(`SELECT room_key, name, photo_key, pin_message, admin_only, allow_leave, created_by, updated_at, is_active
-		FROM rooms WHERE room_key = ? COLLATE NOCASE`, roomKey)
-	var r Room
-	var adminOnly, allowLeave, active int
-	err := row.Scan(&r.Key, &r.Name, &r.PhotoKey, &r.PinMessage, &adminOnly, &allowLeave, &r.CreatedBy, &r.UpdatedAt, &active)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrRoomNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	r.AdminOnly = adminOnly != 0
-	r.AllowLeave = allowLeave != 0
-	r.IsActive = active != 0
-	return &r, nil
 }
 
 // IsActiveRoomMember reports whether userID is an active member of an active
@@ -124,21 +102,6 @@ func (s *Store) ListActiveRoomMemberIDs(roomKey string) ([]int64, error) {
 		out = append(out, id)
 	}
 	return out, rows.Err()
-}
-
-// UpdateRoomPhotoKey updates a room's photo_key and updated_at timestamp.
-func (s *Store) UpdateRoomPhotoKey(roomKey, photoKey string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE rooms SET photo_key = ?, updated_at = ? WHERE room_key = ? COLLATE NOCASE`,
-		photoKey, time.Now().UTC().Format("2006-01-02 15:04:05"), roomKey)
-	if err != nil {
-		return err
-	}
-	if n, err := res.RowsAffected(); err == nil && n == 0 {
-		return ErrRoomNotFound
-	}
-	return nil
 }
 
 // UpdateUserPhotoKey updates a user's profile photo key.

@@ -100,7 +100,7 @@ func (s *Store) CreateRoom(room Room, ownerID int64) error {
 
 // GetRoom returns a room by canonical room key, including inactive rooms.
 func (s *Store) GetRoom(key string) (*Room, error) {
-	row := s.db.QueryRow(`SELECT `+roomCols+` FROM rooms WHERE room_key = ?`, key)
+	row := s.db.QueryRow(`SELECT `+roomCols+` FROM rooms WHERE room_key = ? COLLATE NOCASE`, key)
 	r, err := scanRoom(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrRoomNotFound
