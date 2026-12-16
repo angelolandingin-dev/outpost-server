@@ -1,0 +1,431 @@
+package relay
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha1"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"strings"
+	"testing"
+	"time"
+)
+
+func testHash(seed string) string {
+	sum := sha1.Sum([]byte(seed))
+	return hex.EncodeToString(sum[:])
+}
+
+func startRelay(t *testing.T, mutate func(*Config)) *Service {
+	t.Helper()
+	cfg := Config{
+		Listen:          "127.0.0.1:0",
+		TLSListen:       "",
+		MaxFileBytes:    1 << 20,
+		PairTTL:         2 * time.Second,
+		IdleTimeout:     5 * time.Second,
+		TransferTimeout: 10 * time.Second,
+	}
+	if mutate != nil {
+		mutate(&cfg)
+	}
+	svc, err := New(cfg)
+	if err != nil {
+		t.Fatalf("relay.New: %v", err)
+	}
+	t.Cleanup(svc.Close)
+	if svc.PlainPort() == 0 {
+		t.Fatal("PlainPort is zero")
+	}
+	return svc
+}
+
+func dialSocks(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial relay: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("write greeting: %v", err)
+	}
+	gr := make([]byte, 2)
+	if _, err := io.ReadFull(c, gr); err != nil {
+		t.Fatalf("read greeting reply: %v", err)
+	}
+	if gr[0] != 0x05 || gr[1] != 0x00 {
+		t.Fatalf("unexpected greeting reply: %v", gr)
+	}
+	return c
+}
+
+func dialSocksTLS(t *testing.T, addr string) net.Conn {
+	t.Helper()
+	c, err := tls.DialWithDialer(&net.Dialer{Timeout: 3 * time.Second}, "tcp", addr, &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("dial tls relay: %v", err)
+	}
+	t.Cleanup(func() { _ = c.Close() })
+	_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := c.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("write tls greeting: %v", err)
+	}
+	gr := make([]byte, 2)
+	if _, err := io.ReadFull(c, gr); err != nil {
+		t.Fatalf("read tls greeting reply: %v", err)
+	}
+	if gr[0] != 0x05 || gr[1] != 0x00 {
+		t.Fatalf("unexpected tls greeting reply: %v", gr)
+	}
+	return c
+}
+
+func sendConnect(t *testing.T, c net.Conn, token string) {
+	t.Helper()
+	if len(token) > 255 {
+		t.Fatalf("token too long: %d", len(token))
+	}
+	req := make([]byte, 0, 7+len(token))
+	req = append(req, 0x05, 0x01, 0x00, 0x03, byte(len(token)))
+	req = append(req, []byte(token)...)
+	req = append(req, 0x00, 0x00)
+	if _, err := c.Write(req); err != nil {
+		t.Fatalf("write connect: %v", err)
+	}
+}
+
+func readSocksReply(c net.Conn) (byte, error) {
+	_ = c.SetReadDeadline(time.Now().Add(4 * time.Second))
+	hdr := make([]byte, 4)
+	if _, err := io.ReadFull(c, hdr); err != nil {
+		return 0xff, err
+	}
+	if hdr[0] != 0x05 {
+		return 0xff, fmt.Errorf("bad version %d", hdr[0])
+	}
+	var rest int
+	switch hdr[3] {
+	case 0x01:
+		rest = 6
+	case 0x03:
+		var lb [1]byte
+		if _, err := io.ReadFull(c, lb[:]); err != nil {
+			return hdr[1], err
+		}
+		rest = int(lb[0]) + 2
+	case 0x04:
+		rest = 18
+	default:
+		return hdr[1], fmt.Errorf("bad atyp %d", hdr[3])
+	}
+	drain := make([]byte, rest)
+	if _, err := io.ReadFull(c, drain); err != nil {
+		return hdr[1], err
+	}
+	return hdr[1], nil
+}
+
+func pairConns(t *testing.T, c1, c2 net.Conn, hash, meta string) {
+	t.Helper()
+	sendConnect(t, c1, hash)
+	sendConnect(t, c2, hash+meta)
+	rep1, err := readSocksReply(c1)
+	if err != nil || rep1 != 0 {
+		t.Fatalf("sender reply rep=%d err=%v", rep1, err)
+	}
+	rep2, err := readSocksReply(c2)
+	if err != nil || rep2 != 0 {
+		t.Fatalf("receiver reply rep=%d err=%v", rep2, err)
+	}
+	_ = c1.SetDeadline(time.Now().Add(5 * time.Second))
+	_ = c2.SetDeadline(time.Now().Add(5 * time.Second))
+}
+
+func TestPairingByteIntegrity(t *testing.T) {
+	svc := startRelay(t, nil)
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("file-1")
+
+	c1 := dialSocks(t, addr)
+	sendConnect(t, c1, hash)
+	// Ensure the first connection is registered as pending before the second arrives.
+	time.Sleep(20 * time.Millisecond)
+	c2 := dialSocks(t, addr)
+	sendConnect(t, c2, hash+"||2@a||Bob||1@a/om||filename.bin||0000||0||0||msg")
+
+	rep1, err := readSocksReply(c1)
+	if err != nil || rep1 != 0 {
+		t.Fatalf("sender reply rep=%d err=%v", rep1, err)
+	}
+	rep2, err := readSocksReply(c2)
+	if err != nil || rep2 != 0 {
+		t.Fatalf("receiver reply rep=%d err=%v", rep2, err)
+	}
+
+	payload := make([]byte, 200*1024)
+	for i := range payload {
+		payload[i] = byte(i * 31 / 7)
+	}
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := c1.Write(payload)
+		writeErr <- err
+	}()
+	got := make([]byte, len(payload))
+	if _, err := io.ReadFull(c2, got); err != nil {
+		t.Fatalf("read payload: %v", err)
+	}
+	if err := <-writeErr; err != nil {
+		t.Fatalf("write payload: %v", err)
+	}
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("payload mismatch (got %d bytes)", len(got))
+	}
+
+	// Reverse direction to validate bidirectional splice.
+	if _, err := c2.Write([]byte("ack")); err != nil {
+		t.Fatalf("write ack: %v", err)
+	}
+	ack := make([]byte, 3)
+	if _, err := io.ReadFull(c1, ack); err != nil {
+		t.Fatalf("read ack: %v", err)
+	}
+	if string(ack) != "ack" {
+		t.Fatalf("ack = %q", ack)
+	}
+
+	// Closing either side tears down both.
+	_ = c1.Close()
+	_ = c2.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c2.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected receiver conn to close after peer closed")
+	}
+}
+
+func TestPairingTTLExpiry(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) { cfg.PairTTL = 120 * time.Millisecond })
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	c1 := dialSocks(t, addr)
+	sendConnect(t, c1, testHash("lonely"))
+	start := time.Now()
+	rep, err := readSocksReply(c1)
+	if err != nil {
+		t.Fatalf("read expiry reply: %v", err)
+	}
+	if rep == 0 {
+		t.Fatal("expected failure reply on pairing TTL expiry")
+	}
+	if time.Since(start) < 80*time.Millisecond {
+		t.Fatalf("failure came too early: %v", time.Since(start))
+	}
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c1.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected pending conn to be closed after expiry")
+	}
+}
+
+func TestInvalidRoutingTokensAndMethods(t *testing.T) {
+	svc := startRelay(t, nil)
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	badTokens := []string{
+		"nothex",
+		strings.Repeat("A", 40),
+		strings.Repeat("g", 40),
+		strings.Repeat("0", 39),
+		strings.Repeat("0", 41),
+	}
+	for _, tok := range badTokens {
+		c := dialSocks(t, addr)
+		sendConnect(t, c, tok)
+		rep, err := readSocksReply(c)
+		if err != nil {
+			t.Fatalf("token %q: read reply: %v", tok, err)
+		}
+		if rep == 0 {
+			t.Fatalf("token %q: expected failure reply", tok)
+		}
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		if _, err := c.Read(make([]byte, 1)); err == nil {
+			t.Fatalf("token %q: expected close after failure", tok)
+		}
+	}
+
+	// No no-auth method: expect 05 FF.
+	c, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer c.Close()
+	_ = c.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := c.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		t.Fatalf("write greeting: %v", err)
+	}
+	resp := make([]byte, 2)
+	if _, err := io.ReadFull(c, resp); err != nil {
+		t.Fatalf("read method reply: %v", err)
+	}
+	if resp[0] != 0x05 || resp[1] != 0xff {
+		t.Fatalf("method reply = %v, want 05 ff", resp)
+	}
+}
+
+func TestPairByteCap(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) { cfg.MaxFileBytes = 10 })
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	c1 := dialSocks(t, addr)
+	c2 := dialSocks(t, addr)
+	pairConns(t, c1, c2, testHash("cap"), "||meta")
+
+	payload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	go func() { _, _ = c1.Write(payload) }()
+	_ = c2.SetReadDeadline(time.Now().Add(3 * time.Second))
+	got, err := io.ReadAll(c2)
+	if err != nil {
+		// A deadline error is only acceptable if we already drained the cap.
+		t.Logf("read all: %v", err)
+	}
+	if len(got) != 10 {
+		t.Fatalf("received %d bytes, want cap 10 (%q)", len(got), got)
+	}
+	if !bytes.Equal(got, payload[:10]) {
+		t.Fatalf("received %q, want prefix %q", got, payload[:10])
+	}
+}
+
+func TestHandleIncomingUpload(t *testing.T) {
+	svc := startRelay(t, nil)
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("upload-profile")
+
+	if svc.HandleIncoming("bad", func(net.Conn) {}) {
+		t.Fatal("HandleIncoming accepted invalid hash")
+	}
+	if svc.HandleIncoming(hash, nil) {
+		t.Fatal("HandleIncoming accepted nil handler")
+	}
+	got := make(chan []byte, 1)
+	if !svc.HandleIncoming(hash, func(nc net.Conn) {
+		buf := make([]byte, 5)
+		if _, err := io.ReadFull(nc, buf); err == nil {
+			got <- buf
+		}
+	}) {
+		t.Fatal("HandleIncoming returned false")
+	}
+	if svc.HandleIncoming(hash, func(net.Conn) {}) {
+		t.Fatal("duplicate HandleIncoming accepted")
+	}
+
+	c := dialSocks(t, addr)
+	sendConnect(t, c, hash)
+	rep, err := readSocksReply(c)
+	if err != nil || rep != 0 {
+		t.Fatalf("handler conn reply rep=%d err=%v", rep, err)
+	}
+	if _, err := c.Write([]byte("hello")); err != nil {
+		t.Fatalf("write upload bytes: %v", err)
+	}
+	select {
+	case data := <-got:
+		if string(data) != "hello" {
+			t.Fatalf("handler got %q", data)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("incoming handler was not invoked")
+	}
+	// Handler returns -> relay closes the connection.
+	_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := c.Read(make([]byte, 1)); err == nil {
+		t.Fatal("expected connection close after handler returned")
+	}
+	// One-shot: the handler can be re-registered now.
+	if !svc.HandleIncoming(hash, func(net.Conn) {}) {
+		t.Fatal("handler was not removed after firing")
+	}
+}
+
+func TestCloseUnblocksPendingAndActive(t *testing.T) {
+	svc := startRelay(t, nil)
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	c1 := dialSocks(t, addr)
+	sendConnect(t, c1, testHash("close-pending"))
+	time.Sleep(20 * time.Millisecond)
+	svc.Close()
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.ReadFull(c1, make([]byte, 1)); err == nil {
+		t.Fatal("pending conn still open after Close")
+	}
+	// Listener is closed.
+	if c, err := net.DialTimeout("tcp", addr, 500*time.Millisecond); err == nil {
+		_ = c.Close()
+		t.Fatal("relay still accepting after Close")
+	}
+}
+
+func makeTestTLSConfig(t *testing.T) *tls.Config {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "relay-test"},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		DNSNames:     []string{"localhost"},
+		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create cert: %v", err)
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}
+	return &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
+}
+
+func TestTLSListenerAndCrossListenerPairing(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) {
+		cfg.TLSListen = "127.0.0.1:0"
+		cfg.TLSConfig = makeTestTLSConfig(t)
+	})
+	if svc.TLSPort() == 0 {
+		t.Fatal("TLSPort is zero with TLS configured")
+	}
+	tlsAddr := fmt.Sprintf("127.0.0.1:%d", svc.TLSPort())
+	plainAddr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+	hash := testHash("tls-cross")
+
+	c1 := dialSocksTLS(t, tlsAddr)
+	c2 := dialSocks(t, plainAddr)
+	pairConns(t, c1, c2, hash, "||r")
+	if _, err := c1.Write([]byte("over-tls")); err != nil {
+		t.Fatalf("tls write: %v", err)
+	}
+	buf := make([]byte, len("over-tls"))
+	if _, err := io.ReadFull(c2, buf); err != nil {
+		t.Fatalf("plain read: %v", err)
+	}
+	if string(buf) != "over-tls" {
+		t.Fatalf("got %q", buf)
+	}
+}
+
+func TestNoTLSConfigSkipsTLSListener(t *testing.T) {
+	svc := startRelay(t, nil)
+	if svc.TLSPort() != 0 {
+		t.Fatalf("TLSPort = %d, want 0 when TLSConfig is nil", svc.TLSPort())
+	}
+}

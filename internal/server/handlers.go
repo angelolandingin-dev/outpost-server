@@ -346,7 +346,7 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 				}
 			}
 		case "si":
-			if typ == "set" && c.handleSIQ(n, ch) {
+			if c.handleSIQ(n, ch) {
 				return
 			}
 		case "vcard":
