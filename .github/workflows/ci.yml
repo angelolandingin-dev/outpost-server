@@ -17,10 +17,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version: "stable"
+          go-version-file: go.mod
       - name: Vet
         run: go vet ./...
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
       - name: Build
-        run: go build -trimpath -o outpost-server ./cmd/outpost-server
+        shell: bash
+        run: |
+          ext=""
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then ext=".exe"; fi
+          go build -trimpath -o "outpost-server${ext}" ./cmd/outpost-server

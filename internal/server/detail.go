@@ -3,57 +3,36 @@ package server
 import (
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 )
 
-// loginDetail builds the '^'-separated settings string that Output Messenger
-// clients read from the SASL success element's Detail attribute
-// (OM.Client SaslHandler reads GetAttribute("Detail"); frmMain.UserAuthenticated
-// splits on '^'). Field positions mirror the official server's CS login reply.
-//
-//	[0]  company id
-//	[1]  numeric server user id
-//	[2]  user key / bare JID ("87@a")
-//	[4]  display name
-//	[5]  group/department name
-//	[12] role ("A" admin, "M" manager, "" member)
-//	[13] file block
-//	[15] idle minutes
-//	[16] change password allowed
-//	[17] change email/phone allowed
-//	[18] remote desktop, [19] voice, [20] video, [21] confidential
-//	[22] display mobile status online
-//	[23] change profile picture
-//	[24] disable sign-out
-//	[26] server version
-//	[27] save file on server
-//	[28] enable buzz
-//	[29] previous group chat messages
-//	[30] serverless communication
-//	[31] save log on server
-//	[32] enabled acknowledgement
-//	[33] disallow paste
-//	[34] enabled create chatroom
-//	[35] enabled edit/delete messages
-//	[36] IP range enabled
-//	[37] network id
-//	[38] hide user profile
-//	[39] display all users tab
-//	[40] can change chat background
-//	[41] SSL VOIP server
-//	[48] device id (optional)
-func loginDetail(cfg config.Config, u *store.User) string {
-	const fields = 49
+// loginDetail builds the 65-field (0..64) '^'-separated settings string that
+// Output Messenger clients read from the SASL success element's Detail attribute
+// (OM.OMLinkServerPro.decompiled.cs:56858-56921; frmMain.cs:9970-10122 requires
+// >=50 fields and crashes on 49). Every user-controlled field is escaped with
+// presenceReplaceData so embedded '^' or '|' cannot corrupt field alignment.
+func loginDetail(cfg config.Config, u *store.User, deviceID string) string {
+	const fields = 65
 	f := make([]string, fields)
+	now := time.Now()
 	f[0] = "1"
 	f[1] = strconv.FormatInt(u.ID, 10)
-	f[2] = cfg.UserJID(u.ID)
-	f[4] = u.DisplayName
-	f[5] = u.GroupName
-	f[12] = u.Role
+	f[2] = presenceReplaceData(cfg.UserJID(u.ID))
+	f[3] = presenceReplaceData(u.Username)
+	f[4] = presenceReplaceData(u.DisplayName)
+	f[5] = presenceReplaceData(u.GroupName)
+	f[6] = presenceReplaceData(u.Gender)
+	f[7] = presenceReplaceData(u.Email)
+	f[8] = presenceReplaceData(u.Phone)
+	f[9] = presenceReplaceData(u.PersonalMessage)
+	f[10] = ""
+	f[11] = presenceReplaceData(cfg.CompanyName)
+	f[12] = presenceReplaceData(u.Role)
 	f[13] = "0"
+	f[14] = ""
 	f[15] = "30"
 	f[16] = "0"
 	f[17] = "1"
@@ -64,7 +43,8 @@ func loginDetail(cfg config.Config, u *store.User) string {
 	f[22] = "0"
 	f[23] = "1"
 	f[24] = "0"
-	f[26] = cfg.ServerVersion
+	f[25] = now.UTC().Format("2006-01-02 15:04:05")
+	f[26] = presenceReplaceData(cfg.ServerVersion)
 	f[27] = "0"
 	f[28] = "1"
 	f[29] = "0"
@@ -80,11 +60,34 @@ func loginDetail(cfg config.Config, u *store.User) string {
 	f[39] = "1"
 	f[40] = "1"
 	f[41] = "0"
+	f[42] = "0"
+	f[43] = "0"
+	f[44] = "0"
+	f[45] = "0"
+	f[46] = "0"
+	f[47] = "1"
+	f[48] = presenceReplaceData(deviceID)
+	f[49] = ""
+	f[50] = presenceReplaceData(u.Title)
+	f[51] = "0"
+	f[52] = "0"
+	f[53] = "0"
+	f[54] = ""
+	f[55] = "1"
+	f[56] = now.Format("-07:00")
+	f[57] = "0"
+	f[58] = "0"
+	f[59] = "0"
+	f[60] = "0"
+	f[61] = "0"
+	f[62] = "0"
+	f[63] = "0"
+	f[64] = presenceReplaceData(u.PhotoKey)
 	return strings.Join(f, "^")
 }
 
-// presenceReplaceData protects the cmd='46' record delimiters ("|" and "^")
-// inside personal messages, mirroring the official server's PresenceReplaceData.
+// presenceReplaceData escapes the '^' and '|' delimiters used in Detail and
+// cmd="46" payloads, mirroring the official server's PresenceReplaceData.
 func presenceReplaceData(s string) string {
 	s = strings.ReplaceAll(s, "^", ">K>")
 	s = strings.ReplaceAll(s, "|", ">P>")

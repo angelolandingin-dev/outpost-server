@@ -1,14 +1,17 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -18,15 +21,49 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 )
 
-var programVersion = "0.1.0"
+var programVersion = "0.2.0"
+
+var valueFlagsBeforeCmd = map[string]bool{
+	"config":   true,
+	"data":     true,
+	"listen":   true,
+	"tls-cert": true,
+	"tls-key":  true,
+}
+
+// extractSubcommand finds the subcommand whether global flags appear before or
+// after it, returning the subcommand name (default "serve") and the remaining
+// flag arguments in order.
+func extractSubcommand(args []string) (string, []string) {
+	cmd := ""
+	rest := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+		if cmd == "" && len(a) > 0 && a[0] != '-' {
+			cmd = a
+			continue
+		}
+		rest = append(rest, a)
+		if cmd == "" && strings.HasPrefix(a, "-") && !strings.Contains(a, "=") {
+			name := strings.TrimLeft(a, "-")
+			if valueFlagsBeforeCmd[name] && i+1 < len(args) {
+				i++
+				rest = append(rest, args[i])
+			}
+		}
+	}
+	if cmd == "" {
+		cmd = "serve"
+	}
+	return cmd, rest
+}
 
 func main() {
-	args := os.Args[1:]
-	cmd := "serve"
-	if len(args) > 0 && len(args[0]) > 0 && args[0][0] != '-' {
-		cmd = args[0]
-		args = args[1:]
-	}
+	cmd, args := extractSubcommand(os.Args[1:])
 	var err error
 	switch cmd {
 	case "serve":
@@ -49,17 +86,41 @@ func main() {
 	}
 }
 
-func loadConfigAndStore(args []string) (config.Config, *store.Store, error) {
-	fs := flag.NewFlagSet("outpost-server", flag.ContinueOnError)
+func resolvePassword(flagVal string, fromStdin bool, in io.Reader, promptOut io.Writer) (string, error) {
+	if flagVal != "" {
+		return flagVal, nil
+	}
+	if !fromStdin && promptOut != nil {
+		_, _ = fmt.Fprint(promptOut, "Password: ")
+	}
+	br := bufio.NewReader(in)
+	line, err := br.ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", fmt.Errorf("read password: %w", err)
+	}
+	pw := strings.TrimRight(line, "\r\n")
+	if pw == "" {
+		return "", errors.New("password is required")
+	}
+	return pw, nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to config.json")
-	listen := fs.String("listen", "", "override listen address (default :14121)")
+	listen := fs.String("listen", "", "override listen address (default 127.0.0.1:15121)")
 	dataDir := fs.String("data", "", "override data directory")
+	tlsCert := fs.String("tls-cert", "", "path to TLS certificate PEM file")
+	tlsKey := fs.String("tls-key", "", "path to TLS private key PEM file")
+	noTLS := fs.Bool("no-tls", false, "disable STARTTLS")
+	requireTLS := fs.Bool("require-tls", false, "require STARTTLS before SASL PLAIN even on loopback")
+	allowInsecureRemote := fs.Bool("allow-insecure-remote", false, "allow plaintext SASL PLAIN on non-loopback binds")
 	if err := fs.Parse(args); err != nil {
-		return config.Config{}, nil, err
+		return err
 	}
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		return cfg, nil, err
+		return err
 	}
 	if *listen != "" {
 		cfg.Listen = *listen
@@ -67,15 +128,35 @@ func loadConfigAndStore(args []string) (config.Config, *store.Store, error) {
 	if *dataDir != "" {
 		cfg.DataDir = *dataDir
 	}
-	st, err := store.Open(cfg.DBPath())
-	if err != nil {
-		return cfg, nil, err
+	if *tlsCert != "" {
+		cfg.TLSCert = *tlsCert
 	}
-	return cfg, st, nil
-}
+	if *tlsKey != "" {
+		cfg.TLSKey = *tlsKey
+	}
+	if *noTLS {
+		cfg.NoTLS = true
+	}
+	if *requireTLS {
+		cfg.RequireTLS = true
+	}
+	if *allowInsecureRemote {
+		cfg.AllowInsecureRemote = true
+	}
 
-func cmdServe(args []string) error {
-	cfg, st, err := loadConfigAndStore(args)
+	if cfg.NoTLS && cfg.RequireTLS {
+		return errors.New("cannot combine -no-tls with -require-tls")
+	}
+	if cfg.NoTLS && !config.IsLoopbackAddr(cfg.Listen) && !cfg.AllowInsecureRemote {
+		return errors.New("refusing non-loopback bind with -no-tls without -allow-insecure-remote")
+	}
+
+	tlsCfg, err := server.LoadOrGenerateTLSConfig(cfg)
+	if err != nil {
+		return err
+	}
+
+	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		return err
 	}
@@ -87,7 +168,9 @@ func cmdServe(args []string) error {
 	}
 	logger := log.New(os.Stdout, "", log.LstdFlags)
 	srv := server.New(cfg, st, logger)
-	logger.Printf("outpost-server %s listening on %s (domain=%s, data=%s)", programVersion, ln.Addr(), cfg.Domain, cfg.ResolveDataDir())
+	srv.SetTLSConfig(tlsCfg)
+	logger.Printf("outpost-server %s listening on %s (domain=%s, tls=%v, data=%s)",
+		programVersion, ln.Addr(), cfg.Domain, tlsCfg != nil, cfg.ResolveDataDir())
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -96,12 +179,15 @@ func cmdServe(args []string) error {
 	select {
 	case <-ctx.Done():
 		logger.Println("shutting down")
+		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutCtx); err != nil {
+			logger.Printf("shutdown timed out: %v", err)
+		}
+		<-errCh
 		return nil
 	case err := <-errCh:
-		if err != nil {
-			return err
-		}
-		return nil
+		return err
 	}
 }
 
@@ -111,6 +197,7 @@ func cmdAddUser(args []string) error {
 	dataDir := fs.String("data", "", "override data directory")
 	login := fs.String("login", "", "username (login name)")
 	password := fs.String("password", "", "password")
+	passwordStdin := fs.Bool("password-stdin", false, "read password from stdin")
 	name := fs.String("name", "", "display name")
 	group := fs.String("group", "", "group/department")
 	role := fs.String("role", "", "role: A admin, M manager, empty member")
@@ -120,6 +207,10 @@ func cmdAddUser(args []string) error {
 	photoKey := fs.String("photo-key", "", "profile photo key")
 	pmsg := fs.String("pmsg", "", "personal message")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pw, err := resolvePassword(*password, *passwordStdin, os.Stdin, os.Stderr)
+	if err != nil {
 		return err
 	}
 	cfg, err := config.Load(*cfgPath)
@@ -144,7 +235,7 @@ func cmdAddUser(args []string) error {
 		Role:            *role,
 		PhotoKey:        *photoKey,
 		PersonalMessage: *pmsg,
-	}, *password)
+	}, pw)
 	if err != nil {
 		return err
 	}
@@ -158,7 +249,12 @@ func cmdPasswd(args []string) error {
 	dataDir := fs.String("data", "", "override data directory")
 	login := fs.String("login", "", "username or numeric id")
 	password := fs.String("password", "", "new password")
+	passwordStdin := fs.Bool("password-stdin", false, "read new password from stdin")
 	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	pw, err := resolvePassword(*password, *passwordStdin, os.Stdin, os.Stderr)
+	if err != nil {
 		return err
 	}
 	cfg, err := config.Load(*cfgPath)
@@ -173,7 +269,7 @@ func cmdPasswd(args []string) error {
 		return err
 	}
 	defer st.Close()
-	if err := st.SetPassword(*login, *password); err != nil {
+	if err := st.SetPassword(*login, pw); err != nil {
 		return err
 	}
 	fmt.Println("password updated")
@@ -181,7 +277,20 @@ func cmdPasswd(args []string) error {
 }
 
 func cmdListUsers(args []string) error {
-	cfg, st, err := loadConfigAndStore(args)
+	fs := flag.NewFlagSet("listusers", flag.ContinueOnError)
+	cfgPath := fs.String("config", "", "path to config.json")
+	dataDir := fs.String("data", "", "override data directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return err
+	}
+	if *dataDir != "" {
+		cfg.DataDir = *dataDir
+	}
+	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		return err
 	}
@@ -202,6 +311,3 @@ func cmdListUsers(args []string) error {
 	_ = w.Flush()
 	return nil
 }
-
-var _ = errors.New
-var _ = time.Now

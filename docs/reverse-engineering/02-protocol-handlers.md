@@ -41,7 +41,7 @@ Response header is built as `OM.Packet.protocol.client.Stream` (`[LSP]:63072-630
 
 Features before authentication (`!u.Authenticated`, `[LSP]:63094-63115`):
 
-- If `!modCommon.gRequireTLSBeforeLogin || !c.SslSupport || c.TLSStarted`, add `<mechanisms xmlns="urn:ietf:params:xml:ns:xmpp-sasl">` containing `<mechanism>PLAIN<required/></mechanism>` (the `Mechanism(PLAIN, required: true)` constructor adds a `required` child; `[PKT]:8390-8429`). If `modCommon.gLS.IsADSSOEnabled`, the `mechanisms` element gets attribute `krbspn="<SPN>"` (`[LSP]:63101-63104`, `[LSP]:63131-63138`).
+- If `!modCommon.gRequireTLSBeforeLogin || !c.SslSupport || c.TLSStarted`, add `<mechanisms xmlns="urn:ietf:params:xml:ns:xmpp-sasl">` containing `<mechanism>PLAIN</mechanism>` (`Mechanism(PLAIN, required: true)` sets `Required = true`, which is a no-op in `OM.Packet.decompiled.cs:8404-8430` and emits no `<required/>` child). If `modCommon.gLS.IsADSSOEnabled`, the `mechanisms` element gets attribute `krbspn="<SPN>"` (`[LSP]:63101-63104`, `[LSP]:63131-63138`).
 - Add `<register xmlns="http://jabber.org/features/iq-register"/>` (`[PKT]:8907-8913`, `[LSP]:63106`).
 - If the client sent attribute `tempmsg` starting with `"FORGOTPASSW"`, the result of `ForgotPasswordActions.Process(attribute)` is put on the `<features>` element as attribute `tempmsg` (`[LSP]:63086-63093`, `[LSP]:63107-63110`).
 - If `c.SslSupport && !c.TLSStarted`, add `<starttls xmlns="urn:ietf:params:xml:ns:xmpp-tls"/>` (optional in the model, no `required` child added by the server; `[PKT]:8915-8944`, `[LSP]:63111-63114`).
@@ -435,11 +435,11 @@ CS-side `CSActions` builds batch presence messages in `SendPresence` (`[LSP]:587
 
 ```xml
 <message type="custom" to="<userKey>" from="...">
-  <body>jid1^show1^status1^photo1[^nid1^tclient1]|jid2^...|</body>
+  <body>jid1^show1^status1^photo1[^nid1^tclient1]|jid2^...</body>
 </message>
 ```
 
-Attributes on the custom message: `mt="5"`, `cmd="46"`, `sid="<session>"`; optional `minify="1"` (partial refresh), optional `syncpersonalmessage="1"`, optional `usersasfile` for roster message; `Body` is built by appending each user as `<JID>^<show>^<personal-message>^<photoKey>[^<nid>^<tclient>]` followed by `|`, and the trailing `|` is retained in the body (`[LSP]:58325-58353`, `[LSP]:58370-58389`, `[LSP]:58802-58841`).
+Attributes on the custom message: `mt="5"`, `cmd="46"`, `sid="<session>"`; optional `minify="1"` (partial refresh), optional `syncpersonalmessage="1"`, optional `usersasfile` for roster message; `Body` appends each peer record as `<JID>^<show>^<personal-message>^<photoKey>[^<nid>^<tclient>]|` and appends the requester's own record last with no trailing `|` (`[LSP]:58350`, `[LSP]:58370-58388`, `[LSP]:58802-58841`).
 
 - JID uses `CreateJID(userKeyOrId, "om")` (e.g. `123@askey/om`; `[LSP]:58294-58298`, `[LSP]:58802-58806`).
 - `show` comes from `modCommon.gOnlineUser.GetOnlineUserStatus(onlineU, user)` (empty if none); status is `PresenceReplaceData(personalMessage)` which escapes `^` to `>K>` and `|` to `>P>` (`[LSP]:58378`, `[LSP]:58813; escape helper at [LSP]:6987/7018-7030 via CSConnection.PresenceReverseReplaceData`). `photo` is `user.UserPhoto.PhotoKey` when present.
