@@ -35,14 +35,7 @@ The transport ports come from `ConfigOpt` via `AssignListenPorts()` (`[LSP]:6558
 
 When a client sends `<stream:stream ...>`, the parser emits `OnStreamStart`; on `UnauthUser` and `MultiUser` this is routed to `OnStreamElement` -> `HandlerStorage.GetInvokers(e.GetType())` -> `StreamHandler.ProcessElement` (`[LSP]:52255-52282`, `[LSP]:52795-52839`, `[LSP]:63064-63139`).
 
-Response header is built as `OM.Packet.protocol.client.Stream` (`[LSP]:63072-63084`):
-
-- `Id` = `c.SessionId`
-- `Prefix` = `"stream"`, `DefaultNamespace` = `"jabber:client"`
-- `Version` echoed from the request `version`
-- `From` = request `to`
-- `Language` = `"en"`
-- child `<features xmlns="http://etherx.jabber.org/streams">`
+Response header is built as `OM.Packet.protocol.client.Stream` (`[LSP]:63072-63084`): `Id = c.SessionId`, `Prefix = "stream"`, `DefaultNamespace = "jabber:client"`, `Version` echoed from the request `version`, `From = request to`, `Language = "en"`, child `<features xmlns="http://etherx.jabber.org/streams">`.
 
 `BaseStream.ToString()` inserts `xmlns="jabber:client"` and omits the closing `</stream:stream>` when the stream has child elements (`[PKT]:6273-6288`).
 
@@ -68,14 +61,7 @@ Rejection before TLS: if `modCommon.gRequireTLSBeforeLogin && c.SslSupport && !c
 
 If `modCommon.gCSCon.isConnected` is false, send `SASLFailure(temporary_auth_failure)` and close (`[LSP]:61286-61290`).
 
-Payload: `e.TextBase64` is Base64 of UTF-8 text split on NUL (`"\0"`) into `array` (`[LSP]:61205-61206`; the client builds it at `[CLI]:218-274`):
-
-- `array[0]` = authzid, sent empty by the stock client (`"\0" + username + "\0" + password/accessKey/Kerberos`).
-- `array[1]` = username (login name; `CustomAuthMessage` at `[CLI]:228-231`).
-- `array[2]` = password, or access key, or `<adName>^KRB5:<kerberos-ticket-base64>` (`[CLI]:232-252`, `[CLI]:276-295`).
-- `array[3]` = optional mode/flag. Client stock login sends 3 fields only, so `array.Length` is 3 and the code forwards to CS.
-- The server also checks `twowayauthcode="1"` and extra attributes (`[LSP]:61233-61284`).
-- Client-sent attributes on `<auth>`: `os="win^<version>"` (custom clients), `notwowayauth="1"` when the client does not need two-way auth, `deviceid`, `deviceinfo`, `tclient="1"`, `keepmesignedin="1"`, `sso="1"` (`[CLI]:104-137`). CS also reads `mobilekey`, `dest`, `company`, `department`, `email` (`[LSP]:56598-56665`, `[LSP]:56610-56633`).
+Payload: `e.TextBase64` is Base64 of UTF-8 text split on NUL (`"\0"`) into `array` (`[LSP]:61205-61206`; client at `[CLI]:218-274`): `array[0]` = authzid (sent empty by the stock client), `array[1]` = username (`[CLI]:228-231`), `array[2]` = password, access key, or `<adName>^KRB5:<kerberos-ticket-base64>` (`[CLI]:232-252`, `[CLI]:276-295`), `array[3]` = optional mode/flag (stock login sends 3 fields only, so `array.Length == 3` and the code forwards to CS). The server also checks `twowayauthcode="1"` and extra attributes (`[LSP]:61233-61284`). Client-sent attributes on `<auth>`: `os="win^<version>"` (custom clients), `notwowayauth="1"` when the client does not need two-way auth, `deviceid`, `deviceinfo`, `tclient="1"`, `keepmesignedin="1"`, `sso="1"` (`[CLI]:104-137`). CS also reads `mobilekey`, `dest`, `company`, `department`, `email` (`[LSP]:56598-56665`, `[LSP]:56610-56633`).
 
 If `array.Length > 3`, the server switches on `array[3]` (`[LSP]:61207-61232`):
 
@@ -297,46 +283,24 @@ For `MessageType.custom`, `MessageHandler.ProcessData(u, c, m)` (`[LSP]:61893-61
 | Numeric `cmd` | Enum name | Route |
 | --- | --- | --- |
 | 3 | LoginLinkserver | `Login_Linkserver` (remote server handshake from link server, `[LSP]:7672-7673`) |
-| 27 | NOOperation | `c.SetLastActiveTime()` (`[LSP]:7669-7671`) |
+| 27, 68, 81, 18, 19, 21 | NOOperation, HeartBeat, LeaveGroupChat, FileTransferCancel, LocalFileTransferDone, OfflineFilecancel | NOOperation/HeartBeat only update `SetLastActiveTime()` (68 also `SendtoUser` for MUsers); LeaveGroupChat is an empty method; 18/19/21 return immediately (`[LSP]:7669-7712`, `[LSP]:7796-7799`, `[LSP]:8013-8025`) |
 | 42 | RegisterKey | `ProcessRegisterKey`: updates `c.MobileKey`, `MobileVoiceKey`, `MobileVideoCallPush`, splits `clear`, `voicekey`, `os`, `vcp`, updates `multiUser.RegisterKey` list, sends to CS, removes offline user when `pushconn` (`[LSP]:7939-7996`) |
 | 44, 64, 87, 98, 104, 105, 106, 119, 150 | RequestChatRoom, LastStatus, PluginDetails, IPRange, CustomGroups, AddCustomGroups, AddCustomGroupUsers, DepartmentUsers, SortCustomGroups | set `cid`, `SendToCS` (`[LSP]:7805-7816`) |
 | 52 | NoUpdateClient | set `cid`, `sid`, `to=from`, `CSConnection.RequestOfflineMessage` (`[LSP]:7678-7683`) |
-| 56 | VoiceChat | `ProcessVoiceMessage` (call presence tracking with attrs `K`, `R`, `A`, `C`, `chatroom`); declined-user tracking on messages without `mt` (`[LSP]:8110-8165`) |
+| 56 | VoiceChat | `ProcessVoiceMessage` (call presence with attrs `K`, `R`, `A`, `C`, `chatroom`); declined-user tracking on messages without `mt` (`[LSP]:8110-8165`) |
 | 65, 74, 89 | UnreadMessageExists, ReadMessageID, ActivityLog | set `cid`, `SendToLS` (`[LSP]:7830-7835`) |
-| 66 | DownloadFile | `ProcessDownloadFile` (`[LSP]:8167-8231`): sets from/tsid/sid; if save-file log or `drivefile` -> `gSSCon.Send(e)` with `esid`; else `remoteserver` -> `SendToPluginUser`; else `SendtoUser` |
-| 68 | HeartBeat | `SendtoUser` for MUsers + `c.SetLastActiveTime()` (`[LSP]:7706-7712`) |
-| 69 | TempGroupChats | returns comma-separated room keys (`Body`) from `MUC.GetAllGroupchatKeysForUser` plus user's pending `GroupChats` (`[LSP]:8027-8055`) |
-| 70, 71 | OTRRequest, OTRUsers | echo to sender's other connections / sender (`[LSP]:7719-7725`) |
-| 76 | SignoutAllDevices | sets `SingoutAllDevices = (Body == "1")` (`[LSP]:7726-7728`, `[LSP]:7998-8011`) |
-| 79 | PushNotificationState | `ProcessPushConnectionState` |
-| 80 | AddGroupChatUsers | `MUC.AddUsersToMUC` (unless `rsid` and not `rssinglechat` which goes to plugin internal) (`[LSP]:7696-7705`, `[LSP]:73656-73831`) |
-| 81 | LeaveGroupChat | empty method (`[LSP]:8013-8025`) |
-| 82 | GChatLog | groupchat-only in handler: strips `cmd`, `SendMessage`, logs as `CAD.Chat` (`[LSP]:61793-61803`); on non-groupchat custom it sets `tsid=session` and sends |
-| 83 | ClientScreenshot | `ClientScreenshot.ProcessClientScreenshot(e)` |
-| 86 | ChatroomNotify | `ProcessChatroomNotify` |
+| 66 | DownloadFile | `ProcessDownloadFile`: sets from/tsid/sid; save-file log or `drivefile` -> `gSSCon.Send(e)` with `esid`; `remoteserver` -> `SendToPluginUser`; else `SendtoUser` (`[LSP]:8167-8231`) |
+| 69, 70, 71, 76 | TempGroupChats, OTRRequest, OTRUsers, SignoutAllDevices | 69 returns comma-separated room keys from `MUC.GetAllGroupchatKeysForUser` plus pending `GroupChats`; 70/71 echo to other connections/sender; 76 sets `SingoutAllDevices = (Body == "1")` (`[LSP]:7719-7728`, `[LSP]:7998-8055`) |
+| 80, 113 | AddGroupChatUsers, InviteGroupChatUsers | `MUC.AddUsersToMUC` (unless `rsid` and not `rssinglechat` -> plugin internal); `MUC.InviteUsersToMUC` (`[LSP]:7696-7705`, `[LSP]:73656-73918`) |
+| 82 | GChatLog | groupchat-only: strips `cmd`, `SendMessage`, logs as `CAD.Chat` (`[LSP]:61793-61803`); on non-groupchat custom sets `tsid=session` and sends |
+| 79, 83, 86, 103, 135, 136, 137, 140, 146 | PushNotificationState, ClientScreenshot, ChatroomNotify, SignoutOtherDevice, DeviceHistory, ClearDeviceAccessKey, Tag, SitDwon, TerminalClient | local methods `ProcessPushConnectionState`, `ClientScreenshot.ProcessClientScreenshot`, `ProcessChatroomNotify`, `SignoutOtherDevice`, `ProcessDeviceHistory`, `ClearDeviceAccessKey`, `ProcessTag`, `SitDwon` (typo in enum and method), `ProcessTerminalClient` |
 | 100, 101 | RequestDeviceInfo, ResponseDeviceInfo | 100 `SendtoUser`; 101 appends `||nid||ip||ip4||sessionid||tclient` to `Body` and sends (`[LSP]:8494-8514`) |
-| 103 | SignoutOtherDevice | `SignoutOtherDevice` |
 | 108 | ActiveVoiceChat | returns active voice calls `fromKey|voiceKey|isChatroom;...` (`[LSP]:8057-8108`) |
-| 109, 110, 111, 145 | SyncNormalNotes, SyncSharedNotes, NotesHitory, StarNotes | `NotesActions.*` |
-| 113 | InviteGroupChatUsers | `MUC.InviteUsersToMUC` (`[LSP]:73877-73918`) |
-| 118 | SyncTask | `TaskActions.Process` |
-| 120 | VideoConference | `PluginAction.ProcessThirdPartyVideoConference` |
-| 122 | VoiceCodecSettings | `ResponseVoiceCodecSettings` |
+| 109, 110, 111, 118, 145 | SyncNormalNotes, SyncSharedNotes, NotesHitory, SyncTask, StarNotes | `NotesActions.*`, `TaskActions.Process` |
+| 120, 122, 143, 144, 148, 138, 139, 134 | VideoConference, VoiceCodecSettings, ClientSettings, Report, SyncWorkflow, UserCalendar, WhoLeave, Leave | 120 `PluginAction.ProcessThirdPartyVideoConference`; 122 `ResponseVoiceCodecSettings`; 143 `ClientSettingsActions.Process`; 144 `ReportActions.Process`; 148 `WorkflowActions.Process`; 138 `UserCalendarActions.Process`; 139 if `tz` attr non-empty: `LeaveActions.CheckAndSendLeavesToAll(UserID(e.To), c, tz)`; 134 `LeaveActions.Process` |
 | 124-132 | DriveFileAction, DriveFiles, DeleteDriveFile, DriveFileVersions, DriveFileAllowedShare, DriveFileMove, DriveFileVersionKey, DriveTrashFiles | `DriveFileActions.*` |
-| 134 | Leave | `LeaveActions.Process` |
-| 135, 136 | DeviceHistory, ClearDeviceAccessKey | local device methods |
-| 137 | Tag | `ProcessTag` |
-| 138 | UserCalendar | `UserCalendarActions.Process` |
-| 139 | WhoLeave | if `tz` attr non-empty: `from=Jid`, `LeaveActions.CheckAndSendLeavesToAll(UserID(e.To), c, tz)` |
-| 140 | SitDwon | `SitDwon` (typo is in enum and method) |
-| 142 | PinMessage | `SendToCS(e)` + `SendPinMessageNotify` |
-| 143 | ClientSettings | `ClientSettingsActions.Process` |
-| 144 | Report | `ReportActions.Process` |
-| 146 | TerminalClient | `ProcessTerminalClient` |
-| 148 | SyncWorkflow | `WorkflowActions.Process` |
-| 151 | SingleChatPinMessage | `SendToCS(e)` |
+| 142, 151 | PinMessage, SingleChatPinMessage | 142 `SendToCS(e)` + `SendPinMessageNotify`; 151 `SendToCS(e)` |
 | 41, 53, 90, 102, 115, 123, 133, 147, 152, 153 | UpdateClient, UpdateClientVersion, DownloadLogs, DownloadUserProfile, DownloadRoomProfile, DownloadCalendarFile, DownloadNotesAsFile, DownloadEventsAsFile, DownloadUsersAsFile, DownloadUserLeavesAsFile | set `cid`, `SendToSS(e)` (`[LSP]:7817-7829`) |
-| 18, 19, 21 | FileTransferCancel, LocalFileTransferDone, OfflineFilecancel | return immediately (`[LSP]:7796-7799`) |
 
 Anything else in `OtherProcess` falls through after the optional RSID redirect and the second switch. Enum values not listed here are handled outside `OtherProcess` (CS/LS/SS/plugins) or not at all in this server path.
 
@@ -486,21 +450,13 @@ Attributes on the custom message: `mt="5"`, `cmd="46"`, `sid="<session>"`; optio
 
 `RosterHandler` accepts only `type=get` (`[LSP]:63582-63593`): sets `From = ((MultiUser)u).Jid`, `sid = c.SessionId`, `c.ValidConnection = true`, and calls `modCommon.gCSCon.SendToCS(Commands.MESSAGE_TYPE.Server_Process, e)` (24). `set`/other types are not forwarded by this handler.
 
-CS-side `CSActions.RosterUsers` (`[LSP]:58087-58418`) builds the result IQ:
+CS-side `CSActions.RosterUsers` (`[LSP]:58087-58418`; the catch log message there says `"*** Error in FavoriteUsers"`) builds the result IQ:
 
 - Request attributes read: `sid`, `userupdateddate`, `groupupdateddate`, `refreshdate`, `manualrefresh` (values 2/3 special), `usersasfile`, `minify`, `syncpersonalmessage`, `downloadofflinefile`, `nofiledownload`, `userscount`.
 - `arg.IQ.Query = new Roster()` (`<query xmlns="jabber:iq:roster">`).
 - Result attributes set on the IQ: `fullrefresh = CBit(flag5)`, optional `usersasfile="1"` (or immediate result with `usersasfile="2"` in extended max-users mode), `userupdateddate = <standard date>`, `groupupdateddate`, `refreshdate`, optional `manualrefresh=<n>`; then `arg.User.Send(arg.IQ.ToResult())` unless `manualrefresh==2` or `usersasfile` early return (`[LSP]:58354-58369`, `[LSP]:58219-58225`).
-- Each returned roster entry is a `protocol.iq.RosterItem` (`<item>` in `jabber:iq:roster`; model `[PKT]:9639-9728`, base `Item` with `jid`/`name` at `[PKT]:6101-6137`):
-  - `jid` = `CreateJID(user.UserKey or user.UserID, "om")`
-  - `name` = `user.DisplayName`
-  - `subscription="both"` (hardcoded `SubscriptionType.both`)
-  - optional `pk="<UserPhoto.PhotoKey>"`
-  - optional `hd="1"` when `user.IsHidden`
-  - child `<group><user.GroupName></group>` (always added, even if empty)
-  - optional `pmsg="<PersonalMessage>"` when the user is offline (per `gOnlineUser.IsOfflineUser` and no valid push key) and entry was refreshed
-- Right after the roster result, unless `manualrefresh==2` (and for normal roster get), CS sends the cmd 46 batch presence message described above through `SendChatroomRequest`/favorites (`[LSP]:58370-58408`).
-- The client's `DiscoItems`/roster handling: client `BindResult` then `SessionIq`, then sends IQ get with `<query xmlns="http://jabber.org/protocol/disco#items"/>` to `ServerJId` (`[CLI]:392-415`); roster itself is requested through `XMPPClient` roster IQ with `syncpersonalmessage="1"` on the roster refresh path (`C:\GithubRepos\REA-output\decompiled-om\OM.Client\OM.Client\XMPPClient.cs:701`).
+- Each returned roster entry is a `protocol.iq.RosterItem` (`<item>` in `jabber:iq:roster`; model `[PKT]:9639-9728`, base `Item` with `jid`/`name` at `[PKT]:6101-6137`): `jid = CreateJID(user.UserKey or user.UserID, "om")`, `name = user.DisplayName`, `subscription="both"` (hardcoded `SubscriptionType.both`), optional `pk="<UserPhoto.PhotoKey>"`, optional `hd="1"` when `user.IsHidden`, child `<group><user.GroupName></group>` (always added, even if empty), optional `pmsg="<PersonalMessage>"` when the user is offline (per `gOnlineUser.IsOfflineUser` and no valid push key) and entry was refreshed.
+- Right after the roster result, unless `manualrefresh==2` (and for normal roster get), CS sends the cmd 46 batch presence message described above through `SendChatroomRequest`/favorites (`[LSP]:58370-58408`). The client's `DiscoItems`/roster handling: client `BindResult` then `SessionIq`, then sends IQ get with `<query xmlns="http://jabber.org/protocol/disco#items"/>` to `ServerJId` (`[CLI]:392-415`); roster itself is requested through `XMPPClient` roster IQ with `syncpersonalmessage="1"` on the roster refresh path (`C:\GithubRepos\REA-output\decompiled-om\OM.Client\OM.Client\XMPPClient.cs:701`).
 
 `Presence`/roster ordering: the server does not require roster get before presence; `RosterHandler` only sets `ValidConnection=true` when it sees the roster get, while bind `sync` also sets `ValidConnection=true` and triggers offline history retrieval.
 
@@ -513,8 +469,7 @@ Two room subsystems share the `conference.` domain:
 
 ### Room JID conventions
 
-- `MUC.CONFERENCE = "conference."` (`[LSP]:72783`); room JID server is `conference.<gLOCALIPADDRESS>` (client test fixture `a_133839@conference.59.90.88.195/Kavitha` in `AutoSendMessage.cs:119`).
-- Local part is `<ASKEY>_<roomKey>` for local rooms; `modCommon.GroupServerKey(data)` returns the text before the first `_` and is compared with `modCommon.gASKEY` (`[LSP]:54211-54218`, e.g. `[LSP]:72855-72856`, `[LSP]:63185-63186`). `ChatRoomKey(data)` returns the text after the first `_` (`[LSP]:54220-54229`); `ServiceDiscoItems.Conference` mis-spells the advertised service as `conrerence.<ip>` (`[LSP]:63746`).
+- `MUC.CONFERENCE = "conference."` (`[LSP]:72783`); room JID server is `conference.<gLOCALIPADDRESS>` (client test fixture `a_133839@conference.59.90.88.195/Kavitha` in `AutoSendMessage.cs:119`). Local part is `<ASKEY>_<roomKey>` for local rooms; `modCommon.GroupServerKey(data)` returns the text before the first `_` and is compared with `modCommon.gASKEY` (`[LSP]:54211-54218`, e.g. `[LSP]:72855-72856`, `[LSP]:63185-63186`). `ChatRoomKey(data)` returns the text after the first `_` (`[LSP]:54220-54229`); `ServiceDiscoItems.Conference` mis-spells the advertised service as `conrerence.<ip>` (`[LSP]:63746`).
 - Occupant JID is `room@conference.<ip>/<displayName>`: `MUCUser.UserJid` is the full user JID (`user@askey/resource`) with `UserKey = UserJid.Bare`, `DisplayName = pre.To.Resource` (`[LSP]:64742-64758`). The room-facing "from" for an occupant is stored in `MUCUser.UserPresence.To` (room/nick). `GetUserKeyFromMUC`/`GetUserFromMUC` resolve an occupant from a room JID by matching `UserPresence.To.Resource` (`[LSP]:74594-74669`). `IsThirdUser` (`TH` prefix user key) and `IsPluginUser` (`T` prefix localpart) are tracked flags; `UserJid` strips `"TH"` for third users (`[LSP]:54257-54279`, `[LSP]:64726-64740`).
 
 ### Join / create presence
@@ -533,7 +488,7 @@ Inbound `<presence to="room@conference.<ip>/<nick>"><x xmlns="http://jabber.org/
 Presence broadcasts:
 
 - **Existing occupants to new occupant** (`[LSP]:73008-73117`): clones each occupant's stored `UserPresence`, sets `From = occupant.UserPresence.To` (room/nick), `To = new uJid` (user JID), forces the `<x>` namespace to `http://jabber.org/protocol/muc#user`, adds `<item affiliation="owner|member" role="participant"/>` (`AdminItem` defaults tag `item`), optional `sid` attr, optional `newuser="1"` attribute when the joiner is new and the occupant is owner. If the join presence has `minify` attr, instead sends ONE custom message `Type=custom From=room bare To=user mt="5" cmd="112"` with optional `owner`, `rssinglechat="1"`, `rsid`, `sid`, and `Body` = occupant nicknames joined by `";"` (`[LSP]:73038-73069`). cmd 112 is `CAD.GroupChatUsers`.
-- **New occupant to existing occupants** (`[LSP]:73119-73311`): clones join presence, sets `From = pre.To` (room/nick), attribute `ukey = joiner bare JID`, `<x>` namespace to `muc#user`, adds `<item affiliation="owner|member" role="participant"/>`. Sends to each existing occupant at `occupant.UserJid` (`To`). Then echoes to the joiner with `To = joiner bare/room?` (`uJid = uJid.BareJid`), adds `<status code="110"/>`, optional `sid`, `To = uJid`. Remote-server occupants are grouped; their `rsdest` lists are built from display names separated by `";"`; third-user entries are accumulated with `";"` as well. For non-local/remote rooms `SendNewOccupantToExsitingOccupant` similarly forwards with `rsdest`. `AdminItem` model: attributes `affiliation` (`none/owner/admin/member/outcast`), `role` (`none/moderator/participant/visitor`), `nick` (getter `Nickname` reads attribute `nick`), optional `<reason>`, optional `<actor jid>` (`[PKT]:10221-10612`).
+- **New occupant to existing occupants** (`[LSP]:73119-73311`): clones join presence, sets `From = pre.To` (room/nick), attribute `ukey = joiner bare JID`, `<x>` namespace to `muc#user`, adds `<item affiliation="owner|member" role="participant"/>`. Sends to each existing occupant at `occupant.UserJid` (`To`). Then echoes to the joiner: `uJid = uJid.BareJid`, adds `<status code="110"/>`, optional `sid`, and sends with `To = uJid` (the joiner's bare user JID, not the room occupant JID). Remote-server occupants are grouped; their `rsdest` lists are built from display names separated by `";"`, and third-user entries are accumulated with `";"` as well. `AdminItem` model: attributes `affiliation` (`none/owner/admin/member/outcast`), `role` (`none/moderator/participant/visitor`), `nick` (getter `Nickname` reads attribute `nick`), optional `<reason>`, optional `<actor jid>` (`[PKT]:10221-10612`).
 
 ### Exit and kick
 
@@ -625,12 +580,8 @@ Plain IQs with `<query xmlns="http://jabber.org/protocol/bytestreams">` containi
 
 ### Identity strings and service advertisement
 
-- `ServiceDiscoItems.Init()` (`[LSP]:63744-63754`):
-  - `Conference = $"conrerence.{modCommon.gLOCALIPADDRESS}"` (literal misspelling `conrerence.`), element `<item jid="conrerence.<ip>" name="Chatroom Service"/>`.
-  - `Streamer = $"streamer.{modCommon.gLOCALIPADDRESS}"`, element `<item jid="streamer.<ip>" name="File Transfer Relay"/>`.
-- `ServiceDiscoInfoElements.Init()` (`[LSP]:63707-63722`):
-  - `<identity type="bytestreams" category="proxy" name="File Transfer Relay"/>`
-  - `<feature var="http://jabber.org/protocol/bytestreams"/>`
+- `ServiceDiscoItems.Init()` (`[LSP]:63744-63754`): `Conference = $"conrerence.{modCommon.gLOCALIPADDRESS}"` (literal misspelling `conrerence.`), element `<item jid="conrerence.<ip>" name="Chatroom Service"/>`; `Streamer = $"streamer.{modCommon.gLOCALIPADDRESS}"`, element `<item jid="streamer.<ip>" name="File Transfer Relay"/>`.
+- `ServiceDiscoInfoElements.Init()` (`[LSP]:63707-63722`): `<identity type="bytestreams" category="proxy" name="File Transfer Relay"/>` and `<feature var="http://jabber.org/protocol/bytestreams"/>`.
 - `conference.<ip>` identity (when queried via disco#info): `<identity type="text" category="conference"/>` with features `vcard-temp`, `http://jabber.org/protocol/muc`, `disco#items`, `disco#info` (`[LSP]:63603-63621`).
 - Client discovery order: `disco#items` to `ServerJId` -> finds item whose Jid starts with `"streamer."` -> `disco#info` to it -> checks feature `http://jabber.org/protocol/bytestreams` -> `get` bytestreams query to streamer JID -> takes `host`/`port` from `streamhost` (prefer `ssl2`, then `ssl`) (`[CLI]:417-534`).
 
@@ -639,12 +590,7 @@ Plain IQs with `<query xmlns="http://jabber.org/protocol/bytestreams">` containi
 - **Byte-level XML serialization and attribute ordering** of all replies is inferred from `Element`/`BaseStream.ToString()`; no capture was available. In particular the exact placement of `xmlns` defaults and the unclosed stream header were not observed live.
 - **StartTLS on 14121 when `gSSL=False`**: `StartSSLListen()` checks `modCommon.gSSL` (`[LSP]:10028`), so with `SSL=False` the 14121 listener is not started by `ASListener` (only 14120 if `NonSSL=True`, and 14119 is also gated by `gSSL`). The task description treats 14121 as the default client port; in code its existence depends on the `SSL` config default `True` (`[LSP]:65360`).
 - **Roster result and cmd 46 are built by CSActions**, not by `RosterHandler` or `PresenceAvailableHandler` on the LSP/AS side. In a split deployment they arrive over the `gCSCon` connection and are forwarded by `CSConnection.ProcessData`; exact timing relative to bind and `sync` was not observed. In Direct mode `DirectCSConnection` invokes `CSActions` in-process (`[LSP]:1641-1653`).
-- **History replay on room join**: `SendHistoryMessageToNewOccupant` exists and emits `cmd="78"` at the end (`[LSP]:74173-74236`), but I did not find a call to it in `EnterRoom` or `PresenceAvailableHandler` in the regions read; whether it is invoked from an unread path or dead is unresolved. Also `[LSP]:74194-74198` has an obvious null-dereference bug in its `c == null` path.
-- **`MUC` room creation/title history**: `SendTitleMessage` exists, but the exact trigger that populates `MUCGroupChat.Title`/`Subject` outside the plugin entry points (`EnterRoom` overload with pluginID/title/subject at `[LSP]:42365`) was not traced.
-- **`muc#owner` form described is the legacy `ChatRoom` DB form** (`[LSP]:23867+`, `[LSP]:24049-24350`), reached through IQHandler forwarding to CS. I found no config-form builder for the in-memory `MUC` class.
-- **Duplicate/overlapping IQ routing paths**: `IQHandler` and `CSActions.ProcessData` both contain `muc#owner`, `jabber:iq:register`, SI/bytestream branches; which side observes a stanza depends on `gCSCon`/Direct vs separate deployment. The doc records both sides.
-- **`iq.HasTo` quirk**: `XElement.HasTo` compares `From` against `Jid.Empty`, not `To` (`[PKT]:6350-6359`). With normal stanzas where `to` is present and `from` is absent/null it still evaluates true; exact behavior when `from=""` or `from` equals `Jid.Empty` was not exercised.
-- **`Activate` handling** to the streamer JID: special-cased branch at `[LSP]:63319-63323` is effectively unreachable under the surrounding `if (iq.To != null)`/`HasTo` chain, and normal `HasTo` routing sends it toward SS; the actual SS-side activation handling was not in scope (`[LSP]:13149+`, `[LSP]:722xx`).
-- **Exact `MUser.Send(c, ...)` semantics for temp connections** depend on `IsTempConnection` (`[OM]:6197-6234`); where `IsTempConnection` is set was not traced.
-- **Third-party log/remote-server attributes** (`rsid`, `rssinglechat`, `rsdest`, `remoteserver2`, `serverfirst`, etc.) have deeper handling in `PluginAction`/`RemoteAS`/`ToDoTask` which was not read beyond the call sites named above.
-- **`dt`, `ack`, `mtable`, `rid`** are listed in the task prompt as MessageHandler attributes but are not read by `MessageHandler` except `mtable` on delivery receipts; they appear in LS-side log parsing (`[LSP]:31485-33004`) and ChatRoom form code (`[LSP]:24205`, `[LSP]:24068`). Marked accordingly rather than cl
+- **History replay and titles**: `SendHistoryMessageToNewOccupant` exists and emits `cmd="78"` at the end (`[LSP]:74173-74236`), but I did not find a call to it in `EnterRoom` or `PresenceAvailableHandler`; `[LSP]:74194-74198` also has a null-dereference bug in its `c == null` path. The trigger that populates `MUCGroupChat.Title`/`Subject` outside plugin entry points (`[LSP]:42365`) was not traced.
+- **`muc#owner` form described is the legacy `ChatRoom` DB form** (`[LSP]:23867+`, `[LSP]:24049-24350`), reached through IQHandler forwarding to CS; no config-form builder was found for the in-memory `MUC` class. `IQHandler` and `CSActions.ProcessData` both contain `muc#owner`, `jabber:iq:register`, SI/bytestream branches; which side observes a stanza depends on Direct vs separate deployment.
+- **`iq.HasTo` quirk**: `XElement.HasTo` compares `From` against `Jid.Empty`, not `To` (`[PKT]:6350-6359`). With normal stanzas where `to` is present and `from` is absent/null it still evaluates true; exact behavior when `from=""` or `from` equals `Jid.Empty` was not exercised. Related: the `Activate` streamer branch at `[LSP]:63319-63323` is effectively unreachable under the surrounding `if (iq.To != null)`/`HasTo` chain, so normal `HasTo` routing sends it toward SS; SS-side activation handling was not in scope.
+- **Simplified areas**: exact `MUser.Send(c, ...)` behavior for `IsTempConnection` (`[OM]:6197-6234`) and where that flag is set were not traced; remote-server/plugin attributes (`rsid`, `rssinglechat`, `rsdest`, `remoteserver2`, `serverfirst`) have deeper handling in `PluginAction`/`RemoteAS`/`ToDoTask` beyond the named call sites. **`dt`, `ack`, `mtable`, `rid`** are listed in the task prompt as MessageHandler attributes but are not read by `MessageHandler` except `mtable` on delivery receipts; they appear in LS-side log parsing (`[LSP]:31485-33004`) and ChatRoom form code (`[LSP]:24205`, `[LSP]:24068`).
