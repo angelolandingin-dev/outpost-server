@@ -1,40 +1,59 @@
 // Package config holds Outpost Server runtime settings.
 //
 // Outpost Server is an independent clean-room implementation of the Output
-// Messenger server protocol (XMPP-style TCP stream on port 14121). It keeps its
-// own config and data files under its own directories so it can run on the same
-// machine as Output Messenger Server, Output Messenger and Outpost without any
-// path or port collisions.
+// Messenger server protocol (XMPP-style TCP stream, default 127.0.0.1:15121).
+// It keeps its own config, data, and non-overlapping 151xx ports so it can run
+// alongside Output Messenger Server (14118-14135), Output Messenger, and Outpost
+// without path or port collisions.
 package config
 
 import (
 	"encoding/json"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+)
+
+const (
+	DefaultListen        = "127.0.0.1:15121"
+	DefaultDomain        = "a"
+	DefaultServerVersion = "3.0.16.0"
+	DefaultCompanyName   = "Outpost Server"
 )
 
 type Config struct {
 	// Domain is the XMPP-style server domain used in JIDs (e.g. "a" => 87@a).
 	Domain string `json:"domain"`
-	// Listen is the client-facing XMPP-style listener address (port 14121 by default).
+	// Listen is the client-facing XMPP-style listener address (127.0.0.1:15121 by default).
 	Listen string `json:"listen"`
-	// DataDir stores the server database, uploaded files and logs.
+	// DataDir stores the server database, TLS cert/key, uploaded files, and logs.
 	DataDir string `json:"dataDir"`
-	// ServerVersion is advertised to clients in the SASL success detail string.
+	// ServerVersion is advertised to clients in the SASL success detail string (field 26).
 	ServerVersion string `json:"serverVersion"`
-	// CompanyName is a display label for logs/admin output.
+	// CompanyName is a display label for logs/admin output and Detail field 11.
 	CompanyName string `json:"companyName"`
+	// TLSCert and TLSKey point to PEM files for STARTTLS. When empty and NoTLS is
+	// false, a persistent self-signed ECDSA cert/key pair is generated under DataDir.
+	TLSCert string `json:"tlsCert,omitempty"`
+	TLSKey  string `json:"tlsKey,omitempty"`
+	// NoTLS disables STARTTLS advertisement and negotiation.
+	NoTLS bool `json:"noTls,omitempty"`
+	// RequireTLS forces STARTTLS before SASL PLAIN even on loopback binds.
+	RequireTLS bool `json:"requireTls,omitempty"`
+	// AllowInsecureRemote permits plaintext SASL PLAIN on non-loopback binds.
+	AllowInsecureRemote bool `json:"allowInsecureRemote,omitempty"`
 }
 
 func Default() Config {
 	return Config{
-		Domain:        "a",
-		Listen:        ":14121",
+		Domain:        DefaultDomain,
+		Listen:        DefaultListen,
 		DataDir:       "",
-		ServerVersion: "3.0.16",
-		CompanyName:   "Outpost Server",
+		ServerVersion: DefaultServerVersion,
+		CompanyName:   DefaultCompanyName,
 	}
 }
 
@@ -76,13 +95,16 @@ func Load(path string) (Config, error) {
 		return Default(), err
 	}
 	if strings.TrimSpace(cfg.Domain) == "" {
-		cfg.Domain = "a"
+		cfg.Domain = DefaultDomain
 	}
 	if strings.TrimSpace(cfg.Listen) == "" {
-		cfg.Listen = ":14121"
+		cfg.Listen = DefaultListen
 	}
 	if strings.TrimSpace(cfg.ServerVersion) == "" {
-		cfg.ServerVersion = "3.0.16"
+		cfg.ServerVersion = DefaultServerVersion
+	}
+	if strings.TrimSpace(cfg.CompanyName) == "" {
+		cfg.CompanyName = DefaultCompanyName
 	}
 	return cfg, nil
 }
@@ -92,14 +114,14 @@ func Save(path string, cfg Config) error {
 	if strings.TrimSpace(path) == "" {
 		path = ConfigPath()
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(path, raw, 0o644)
+	return os.WriteFile(path, raw, 0o600)
 }
 
 func (c Config) ResolveDataDir() string {
@@ -115,27 +137,22 @@ func (c Config) DBPath() string {
 
 // UserJID returns the bare JID for a numeric server user id ("87@a").
 func (c Config) UserJID(id int64) string {
-	return itoa(id) + "@" + c.Domain
+	return strconv.FormatInt(id, 10) + "@" + c.Domain
 }
 
-func itoa(v int64) string {
-	if v == 0 {
-		return "0"
+// IsLoopbackAddr reports whether a host:port listen address targets loopback only.
+func IsLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
 	}
-	neg := v < 0
-	if neg {
-		v = -v
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false
 	}
-	var b [24]byte
-	i := len(b)
-	for v > 0 {
-		i--
-		b[i] = byte('0' + v%10)
-		v /= 10
+	if strings.EqualFold(host, "localhost") {
+		return true
 	}
-	if neg {
-		i--
-		b[i] = '-'
-	}
-	return string(b[i:])
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }

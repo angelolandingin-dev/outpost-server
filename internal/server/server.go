@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -22,55 +23,145 @@ import (
 )
 
 const (
-	nsClient    = "jabber:client"
-	nsStream    = "http://etherx.jabber.org/streams"
-	nsSASL      = "urn:ietf:params:xml:ns:xmpp-sasl"
-	nsBind      = "urn:ietf:params:xml:ns:xmpp-bind"
-	nsSession   = "urn:ietf:params:xml:ns:xmpp-session"
-	nsRoster    = "jabber:iq:roster"
-	nsPing      = "urn:xmpp:ping"
-	nsDiscoInfo = "http://jabber.org/protocol/disco#info"
-	nsVersion   = "jabber:iq:version"
-	nsVCard     = "vcard-temp"
-	nsMuc       = "http://jabber.org/protocol/muc"
-	nsMucOwner  = "http://jabber.org/protocol/muc#owner"
-	nsMucUser   = "http://jabber.org/protocol/muc#user"
+	nsClient      = "jabber:client"
+	nsStream      = "http://etherx.jabber.org/streams"
+	nsTLS         = "urn:ietf:params:xml:ns:xmpp-tls"
+	nsSASL        = "urn:ietf:params:xml:ns:xmpp-sasl"
+	nsBind        = "urn:ietf:params:xml:ns:xmpp-bind"
+	nsSession     = "urn:ietf:params:xml:ns:xmpp-session"
+	nsRoster      = "jabber:iq:roster"
+	nsPing        = "urn:xmpp:ping"
+	nsDiscoInfo   = "http://jabber.org/protocol/disco#info"
+	nsVersion     = "jabber:iq:version"
+	nsVCard       = "vcard-temp"
+	nsVCardUpdate = "vcard-temp:x:update"
+	nsXEvent      = "jabber:x:event"
+	nsDelay       = "urn:xmpp:delay"
+	nsStanzas     = "urn:ietf:params:xml:ns:xmpp-stanzas"
+)
+
+const (
+	sendQueueCap        = 256
+	defaultWriteTimeout = 10 * time.Second
+	tlsHandshakeTimeout = 15 * time.Second
+	maxAuthAttempts     = 5
+)
+
+var (
+	ErrConnClosed    = errors.New("connection closed")
+	ErrSendQueueFull = errors.New("outbound send queue full")
 )
 
 type Server struct {
-	cfg config.Config
-	st  *store.Store
-	Log *log.Logger
+	cfg          config.Config
+	st           *store.Store
+	Log          *log.Logger
+	writeTimeout time.Duration
 
-	mu    sync.Mutex
-	conns map[int64]map[*Conn]struct{}
+	tlsMu     sync.RWMutex
+	tlsConfig *tls.Config
+
+	// offlineMu serializes offline-queue insertion with a connection's
+	// offline-drain -> ready transition so messages are never reordered or stranded.
+	offlineMu sync.Mutex
+
+	mu        sync.Mutex
+	conns     map[int64]map[*Conn]struct{}
+	allActive map[*Conn]struct{}
+	listeners map[net.Listener]struct{}
+	closing   bool
+
+	wg sync.WaitGroup
 }
 
 func New(cfg config.Config, st *store.Store, logger *log.Logger) *Server {
 	if logger == nil {
 		logger = log.New(io.Discard, "", 0)
 	}
-	return &Server{
-		cfg:   cfg,
-		st:    st,
-		Log:   logger,
-		conns: make(map[int64]map[*Conn]struct{}),
+	s := &Server{
+		cfg:          cfg,
+		st:           st,
+		Log:          logger,
+		writeTimeout: defaultWriteTimeout,
+		conns:        make(map[int64]map[*Conn]struct{}),
+		allActive:    make(map[*Conn]struct{}),
+		listeners:    make(map[net.Listener]struct{}),
 	}
+	if !cfg.NoTLS {
+		if tc, err := LoadOrGenerateTLSConfig(cfg); err == nil {
+			s.tlsConfig = tc
+		} else {
+			logger.Printf("warning: TLS init failed: %v", err)
+		}
+	}
+	return s
 }
 
 func (s *Server) Config() config.Config { return s.cfg }
 func (s *Server) Store() *store.Store   { return s.st }
 
-// Serve accepts connections until ctx is cancelled or the listener fails.
+func (s *Server) SetTLSConfig(tc *tls.Config) {
+	s.tlsMu.Lock()
+	s.tlsConfig = tc
+	s.tlsMu.Unlock()
+}
+
+func (s *Server) getTLSConfig() *tls.Config {
+	s.tlsMu.RLock()
+	defer s.tlsMu.RUnlock()
+	return s.tlsConfig
+}
+
+func (s *Server) hasTLS() bool {
+	return s.getTLSConfig() != nil
+}
+
+// tlsRequired reports whether STARTTLS must be negotiated before SASL PLAIN.
+func (s *Server) tlsRequired() bool {
+	if s.cfg.RequireTLS {
+		return true
+	}
+	if !config.IsLoopbackAddr(s.cfg.Listen) && !s.cfg.AllowInsecureRemote {
+		return true
+	}
+	return false
+}
+
+// Serve accepts connections until ctx is cancelled, Shutdown is called, or the listener fails.
 func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
-	go func() {
-		<-ctx.Done()
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return nil
+	}
+	s.listeners[ln] = struct{}{}
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.listeners, ln)
+		s.mu.Unlock()
 		_ = ln.Close()
 	}()
+
+	stopWatch := make(chan struct{})
+	defer close(stopWatch)
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = ln.Close()
+		case <-stopWatch:
+		}
+	}()
+
 	for {
 		nc, err := ln.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
+			s.mu.Lock()
+			closing := s.closing
+			s.mu.Unlock()
+			if ctx.Err() != nil || closing {
 				return nil
 			}
 			var ne net.Error
@@ -79,48 +170,241 @@ func (s *Server) Serve(ctx context.Context, ln net.Listener) error {
 			}
 			return err
 		}
-		go s.HandleConn(nc)
+		s.wg.Add(1)
+		go func(conn net.Conn) {
+			defer s.wg.Done()
+			s.handleConn(conn)
+		}(nc)
+	}
+}
+
+// Shutdown closes all listeners and active client connections and waits for
+// all connection handlers to finish or for ctx to expire.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.mu.Lock()
+	s.closing = true
+	lns := make([]net.Listener, 0, len(s.listeners))
+	for ln := range s.listeners {
+		lns = append(lns, ln)
+	}
+	active := make([]*Conn, 0, len(s.allActive))
+	for c := range s.allActive {
+		active = append(active, c)
+	}
+	s.mu.Unlock()
+
+	for _, ln := range lns {
+		_ = ln.Close()
+	}
+	for _, c := range active {
+		c.Close()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
 // HandleConn owns a single client TCP connection for its full lifetime.
 func (s *Server) HandleConn(nc net.Conn) {
+	s.wg.Add(1)
+	defer s.wg.Done()
+	s.handleConn(nc)
+}
+
+func (s *Server) handleConn(nc net.Conn) {
+	sendCh := make(chan string, sendQueueCap)
+	writeDone := make(chan struct{})
 	c := &Conn{
 		srv:       s,
 		nc:        nc,
 		br:        bufio.NewReaderSize(nc, 32*1024),
+		sendCh:    sendCh,
+		writeDone: writeDone,
 		sessionID: randomHex(8),
 		streamID:  randomHex(4),
 	}
+
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		close(sendCh)
+		close(writeDone)
+		_ = nc.Close()
+		return
+	}
+	s.allActive[c] = struct{}{}
+	s.mu.Unlock()
+
+	go c.writeLoop(nc, sendCh, writeDone)
+
 	defer c.cleanup()
+	defer func() {
+		if r := recover(); r != nil {
+			s.Log.Printf("panic in conn %s: %v", c, r)
+		}
+	}()
+
 	c.readLoop()
 }
 
 type Conn struct {
-	srv *Server
-	nc  net.Conn
-	br  *bufio.Reader
-
-	wmu sync.Mutex
-
+	srv       *Server
 	sessionID string
-	streamID  string
 
+	// br is accessed exclusively by readLoop.
+	br *bufio.Reader
+
+	// stateMu protects all mutable connection/session fields below.
+	stateMu       sync.Mutex
+	nc            net.Conn
+	sendCh        chan string
+	sendClosed    bool
+	writeDone     chan struct{}
+	streamID      string
+	tlsStarted    bool
 	authenticated bool
+	authFailures  int
 	authUser      *store.User
+	deviceID      string
 	bound         bool
+	ready         bool
 	user          *store.User
 	resource      string
 	fullJID       string
 	bareJID       string
+	available     bool
+	invisible     bool
+	offlineSent   bool
+	show          string
+	status        string
+	priority      string
+	closed        bool
+	cleaned       bool
+}
 
-	available   bool
-	offlineSent bool
-	show        string
-	status      string
-	priority    string
+type connSnapshot struct {
+	sessionID     string
+	tlsStarted    bool
+	authenticated bool
+	bound         bool
+	ready         bool
+	user          store.User
+	hasUser       bool
+	resource      string
+	fullJID       string
+	bareJID       string
+	available     bool
+	invisible     bool
+	show          string
+	status        string
+	priority      string
+	closed        bool
+}
 
-	closed bool
+func (c *Conn) snapshot() connSnapshot {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.snapshotLocked()
+}
+
+func (c *Conn) snapshotLocked() connSnapshot {
+	snap := connSnapshot{
+		sessionID:     c.sessionID,
+		tlsStarted:    c.tlsStarted,
+		authenticated: c.authenticated,
+		bound:         c.bound,
+		ready:         c.ready,
+		resource:      c.resource,
+		fullJID:       c.fullJID,
+		bareJID:       c.bareJID,
+		available:     c.available,
+		invisible:     c.invisible,
+		show:          c.show,
+		status:        c.status,
+		priority:      c.priority,
+		closed:        c.closed,
+	}
+	if c.user != nil {
+		snap.user = *c.user
+		snap.hasUser = true
+	}
+	return snap
+}
+
+func (c *Conn) isClosed() bool {
+	c.stateMu.Lock()
+	defer c.stateMu.Unlock()
+	return c.closed
+}
+
+func (c *Conn) remoteAddr() string {
+	c.stateMu.Lock()
+	nc := c.nc
+	c.stateMu.Unlock()
+	if nc == nil || nc.RemoteAddr() == nil {
+		return ""
+	}
+	return nc.RemoteAddr().String()
+}
+
+// Close closes the outbound queue and underlying socket immediately without
+// acquiring Server.mu.
+func (c *Conn) Close() {
+	c.stateMu.Lock()
+	c.closed = true
+	if !c.sendClosed && c.sendCh != nil {
+		c.sendClosed = true
+		close(c.sendCh)
+	}
+	nc := c.nc
+	c.stateMu.Unlock()
+	if nc != nil {
+		_ = nc.Close()
+	}
+}
+
+// CloseAfterFlush marks the connection closed, waits for already-queued stanzas
+// (such as a SASL or TLS failure response) to flush via writeLoop, then closes
+// the socket.
+func (c *Conn) CloseAfterFlush() {
+	c.stateMu.Lock()
+	c.closed = true
+	if !c.sendClosed && c.sendCh != nil {
+		c.sendClosed = true
+		close(c.sendCh)
+	}
+	writeDone := c.writeDone
+	nc := c.nc
+	c.stateMu.Unlock()
+	if writeDone != nil {
+		<-writeDone
+	}
+	if nc != nil {
+		_ = nc.Close()
+	}
+}
+
+func (c *Conn) writeLoop(nc net.Conn, sendCh <-chan string, done chan<- struct{}) {
+	defer close(done)
+	for msg := range sendCh {
+		if err := nc.SetWriteDeadline(time.Now().Add(c.srv.writeTimeout)); err != nil {
+			c.Close()
+			return
+		}
+		if _, err := io.WriteString(nc, msg); err != nil {
+			c.Close()
+			return
+		}
+	}
 }
 
 func randomHex(n int) string {
@@ -134,14 +418,24 @@ func randomHex(n int) string {
 	return hex.EncodeToString(b)
 }
 
+// writeRaw enqueues a raw XML payload onto the connection's bounded outbound
+// channel. If the channel is full (slow or stalled reader), the connection is
+// closed immediately instead of stalling peers.
 func (c *Conn) writeRaw(s string) error {
-	c.wmu.Lock()
-	defer c.wmu.Unlock()
-	if c.closed {
-		return errors.New("connection closed")
+	c.stateMu.Lock()
+	if c.closed || c.sendClosed || c.sendCh == nil {
+		c.stateMu.Unlock()
+		return ErrConnClosed
 	}
-	_, err := io.WriteString(c.nc, s)
-	return err
+	select {
+	case c.sendCh <- s:
+		c.stateMu.Unlock()
+		return nil
+	default:
+		c.stateMu.Unlock()
+		c.Close()
+		return ErrSendQueueFull
+	}
 }
 
 func (c *Conn) writeNode(n *xmlstream.Node) error {
@@ -164,33 +458,23 @@ func (c *Conn) readLoop() {
 		case xmlstream.KindStreamClose:
 			return
 		case xmlstream.KindStanza:
-			c.handleStanza(tok.Stanza)
+			if c.handleStanza(tok.Stanza) {
+				r = xmlstream.NewReader(c.br)
+			}
 		}
-		c.wmu.Lock()
-		closed := c.closed
-		c.wmu.Unlock()
-		if closed {
+		if c.isClosed() {
 			return
 		}
 	}
 }
 
-func (s *Server) addConn(c *Conn) {
+func (s *Server) removeConn(c *Conn, uid int64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.conns[c.user.ID] == nil {
-		s.conns[c.user.ID] = make(map[*Conn]struct{})
-	}
-	s.conns[c.user.ID][c] = struct{}{}
-}
-
-func (s *Server) removeConn(c *Conn) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if m := s.conns[c.user.ID]; m != nil {
+	if m := s.conns[uid]; m != nil {
 		delete(m, c)
 		if len(m) == 0 {
-			delete(s.conns, c.user.ID)
+			delete(s.conns, uid)
 		}
 	}
 }
@@ -206,38 +490,83 @@ func (s *Server) connsOf(uid int64) []*Conn {
 	return out
 }
 
-func (s *Server) onlineUsersLocked() map[int64][]*Conn {
-	out := make(map[int64][]*Conn, len(s.conns))
-	for uid, m := range s.conns {
-		list := make([]*Conn, 0, len(m))
-		for c := range m {
-			list = append(list, c)
+func (s *Server) connsOfReady(uid int64) []*Conn {
+	all := s.connsOf(uid)
+	out := make([]*Conn, 0, len(all))
+	for _, c := range all {
+		if c.snapshot().ready {
+			out = append(out, c)
 		}
-		out[uid] = list
 	}
 	return out
 }
 
-// cleanup runs when a connection ends. It broadcasts unavailable presence.
+func (s *Server) hasAvailableSession(uid int64, exclude *Conn) bool {
+	for _, c := range s.connsOf(uid) {
+		if c == exclude {
+			continue
+		}
+		if c.snapshot().available {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) updateUserSnapshot(u *store.User) {
+	for _, c := range s.connsOf(u.ID) {
+		cp := *u
+		c.stateMu.Lock()
+		if c.user != nil {
+			c.user = &cp
+		}
+		if c.authUser != nil {
+			cp2 := *u
+			c.authUser = &cp2
+		}
+		c.stateMu.Unlock()
+	}
+}
+
+// cleanup runs when a connection ends. It removes the connection first and
+// broadcasts unavailable presence to peers only if the user has zero remaining
+// available sessions.
 func (c *Conn) cleanup() {
-	if c.closed {
+	c.stateMu.Lock()
+	if c.cleaned {
+		c.stateMu.Unlock()
 		return
 	}
-	wasAvailable := c.available
-	uid := int64(0)
-	if c.user != nil {
-		uid = c.user.ID
-	}
-	c.wmu.Lock()
+	c.cleaned = true
+	snap := c.snapshotLocked()
 	c.closed = true
-	c.wmu.Unlock()
-	if c.bound && uid > 0 {
-		if wasAvailable {
-			c.srv.broadcastPresence(c, false)
-		}
-		c.srv.removeConn(c)
+	c.available = false
+	c.ready = false
+	if !c.sendClosed && c.sendCh != nil {
+		c.sendClosed = true
+		close(c.sendCh)
 	}
-	_ = c.nc.Close()
+	nc := c.nc
+	writeDone := c.writeDone
+	c.stateMu.Unlock()
+
+	if nc != nil {
+		_ = nc.Close()
+	}
+	if writeDone != nil {
+		<-writeDone
+	}
+
+	c.srv.mu.Lock()
+	delete(c.srv.allActive, c)
+	c.srv.mu.Unlock()
+
+	if snap.bound && snap.hasUser && snap.user.ID > 0 {
+		c.srv.removeConn(c, snap.user.ID)
+		if snap.available && !c.srv.hasAvailableSession(snap.user.ID, nil) {
+			c.srv.broadcastPresenceSnapshot(snap, false)
+		}
+	}
 }
 
 // splitJID splits "local@domain/resource" into its parts.
@@ -271,13 +600,10 @@ func numericUserID(bare string) int64 {
 	return id
 }
 
-var _ = nsMuc
-var _ = nsMucOwner
-var _ = nsMucUser
-
 func (c *Conn) String() string {
-	if c.fullJID != "" {
-		return c.fullJID
+	snap := c.snapshot()
+	if snap.fullJID != "" {
+		return snap.fullJID
 	}
 	return fmt.Sprintf("conn(%s)", c.sessionID)
 }

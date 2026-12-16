@@ -1,23 +1,31 @@
 package server
 
 import (
+	"bufio"
+	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
+	"encoding/hex"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
+	"time"
+	"unicode/utf8"
 
-	"github.com/angelolandingin-dev/outpost-server/internal/store"
 	"github.com/angelolandingin-dev/outpost-server/internal/xmlstream"
 )
 
-func (c *Conn) handleStanza(n *xmlstream.Node) {
+// handleStanza dispatches one top-level stanza and returns true if the stream
+// reader must be reset (after STARTTLS or SASL success).
+func (c *Conn) handleStanza(n *xmlstream.Node) bool {
 	if n == nil {
-		return
+		return false
 	}
 	switch strings.ToLower(n.Local) {
+	case "starttls":
+		return c.handleStartTLS()
 	case "auth":
-		c.handleAuth(n)
+		return c.handleAuth(n)
 	case "iq":
 		c.handleIQ(n)
 	case "presence":
@@ -25,69 +33,193 @@ func (c *Conn) handleStanza(n *xmlstream.Node) {
 	case "message":
 		c.handleMessage(n)
 	}
+	return false
 }
 
 // onStreamOpen answers a <stream:stream ...> opening tag with the stream
-// header and the appropriate features (pre-auth or post-auth).
+// header and the appropriate features (pre-TLS, pre-auth, or post-auth).
 func (c *Conn) onStreamOpen(_ map[string]string) {
+	c.stateMu.Lock()
 	c.streamID = randomHex(4)
+	streamID := c.streamID
+	authed := c.authenticated
+	tlsStarted := c.tlsStarted
+	c.stateMu.Unlock()
+
 	header := fmt.Sprintf(
 		`<stream:stream xmlns="jabber:client" xmlns:stream="http://etherx.jabber.org/streams" id="%s" from="%s" version="1.0" xml:lang="en">`,
-		c.streamID, xmlstream.EscapeAttr(c.srv.cfg.Domain),
+		streamID, xmlstream.EscapeAttr(c.srv.cfg.Domain),
 	)
-	var features string
-	if !c.authenticated {
-		features = `<stream:features><mechanisms xmlns="urn:ietf:params:xml:ns:xmpp-sasl"><mechanism>PLAIN</mechanism></mechanisms><register xmlns="http://jabber.org/features/iq-register"/></stream:features>`
+	var sb strings.Builder
+	sb.WriteString(header)
+	sb.WriteString("<stream:features>")
+	if !authed {
+		if !c.srv.tlsRequired() || tlsStarted {
+			sb.WriteString(`<mechanisms xmlns="urn:ietf:params:xml:ns:xmpp-sasl"><mechanism>PLAIN</mechanism></mechanisms>`)
+		}
+		sb.WriteString(`<register xmlns="http://jabber.org/features/iq-register"/>`)
+		if c.srv.hasTLS() && !tlsStarted {
+			sb.WriteString(`<starttls xmlns="urn:ietf:params:xml:ns:xmpp-tls"/>`)
+		}
 	} else {
-		features = `<stream:features><bind xmlns="urn:ietf:params:xml:ns:xmpp-bind"/><session xmlns="urn:ietf:params:xml:ns:xmpp-session"/></stream:features>`
+		sb.WriteString(`<bind xmlns="urn:ietf:params:xml:ns:xmpp-bind"/><session xmlns="urn:ietf:params:xml:ns:xmpp-session"/>`)
 	}
-	_ = c.writeRaw(header + features)
+	sb.WriteString("</stream:features>")
+	_ = c.writeRaw(sb.String())
+}
+
+func (c *Conn) handleStartTLS() bool {
+	tlsCfg := c.srv.getTLSConfig()
+	c.stateMu.Lock()
+	if c.authenticated || c.tlsStarted || tlsCfg == nil || c.closed {
+		c.stateMu.Unlock()
+		_ = c.writeRaw(`<failure xmlns="urn:ietf:params:xml:ns:xmpp-tls"/>`)
+		c.CloseAfterFlush()
+		return false
+	}
+	// Enqueue <proceed/> and close the plaintext send channel so writeLoop
+	// flushes it completely and exits before we take ownership of c.nc for TLS.
+	var oldDone chan struct{}
+	if !c.sendClosed && c.sendCh != nil {
+		select {
+		case c.sendCh <- `<proceed xmlns="urn:ietf:params:xml:ns:xmpp-tls"/>`:
+		default:
+			c.stateMu.Unlock()
+			c.Close()
+			return false
+		}
+		c.sendClosed = true
+		close(c.sendCh)
+		oldDone = c.writeDone
+	}
+	rawConn := c.nc
+	c.stateMu.Unlock()
+
+	if oldDone != nil {
+		<-oldDone
+	}
+	if c.isClosed() {
+		return false
+	}
+
+	tlsConn := tls.Server(rawConn, tlsCfg)
+	// Publish tlsConn on c.nc before Handshake so Shutdown/Close interrupts it.
+	c.stateMu.Lock()
+	if c.closed {
+		c.stateMu.Unlock()
+		_ = tlsConn.Close()
+		return false
+	}
+	c.nc = tlsConn
+	c.stateMu.Unlock()
+
+	_ = tlsConn.SetDeadline(time.Now().Add(tlsHandshakeTimeout))
+	if err := tlsConn.Handshake(); err != nil {
+		c.srv.Log.Printf("starttls handshake failed remote=%s: %v", c.remoteAddr(), err)
+		c.Close()
+		return false
+	}
+	_ = tlsConn.SetDeadline(time.Time{})
+
+	newSendCh := make(chan string, sendQueueCap)
+	newWriteDone := make(chan struct{})
+	c.stateMu.Lock()
+	if c.closed {
+		c.stateMu.Unlock()
+		close(newSendCh)
+		close(newWriteDone)
+		_ = tlsConn.Close()
+		return false
+	}
+	c.tlsStarted = true
+	c.sendCh = newSendCh
+	c.sendClosed = false
+	c.writeDone = newWriteDone
+	c.stateMu.Unlock()
+
+	go c.writeLoop(tlsConn, newSendCh, newWriteDone)
+	c.br = bufio.NewReaderSize(tlsConn, 32*1024)
+	return true
 }
 
 func (c *Conn) saslFailure(condition string, custom string) {
 	if custom != "" {
-		_ = c.writeRaw(fmt.Sprintf(`<failure xmlns="urn:ietf:params:xml:ns:xmpp-sasl"><not-authorized/><text>%s</text></failure>`, xmlstream.EscapeText(custom)))
+		_ = c.writeRaw(fmt.Sprintf(`<failure xmlns="urn:ietf:params:xml:ns:xmpp-sasl"><custom-error/><text>%s</text></failure>`, xmlstream.EscapeText(custom)))
 		return
 	}
 	_ = c.writeRaw(fmt.Sprintf(`<failure xmlns="urn:ietf:params:xml:ns:xmpp-sasl"><%s/></failure>`, condition))
 }
 
-func (c *Conn) handleAuth(n *xmlstream.Node) {
-	if c.authenticated {
-		return
+func (c *Conn) recordAuthFailure() {
+	c.stateMu.Lock()
+	c.authFailures++
+	tooMany := c.authFailures >= maxAuthAttempts
+	c.stateMu.Unlock()
+	if tooMany {
+		c.CloseAfterFlush()
+	}
+}
+
+func (c *Conn) handleAuth(n *xmlstream.Node) bool {
+	c.stateMu.Lock()
+	authed := c.authenticated
+	tlsStarted := c.tlsStarted
+	c.stateMu.Unlock()
+	if authed {
+		return false
+	}
+	if c.srv.tlsRequired() && !tlsStarted {
+		c.saslFailure("", "A secure (TLS) connection is required.")
+		c.CloseAfterFlush()
+		return false
 	}
 	mech := strings.ToUpper(strings.TrimSpace(n.Get("mechanism")))
 	if mech != "PLAIN" {
 		c.saslFailure("invalid-mechanism", "")
-		return
+		c.recordAuthFailure()
+		return false
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(n.Text))
 	if err != nil {
 		c.saslFailure("incorrect-encoding", "")
-		return
+		c.recordAuthFailure()
+		return false
 	}
 	parts := strings.Split(string(decoded), "\x00")
 	if len(parts) < 3 {
 		c.saslFailure("not-authorized", "")
-		return
+		c.recordAuthFailure()
+		return false
 	}
 	login := parts[1]
-	password := strings.Join(parts[2:], "\x00")
+	password := parts[2]
+	deviceID := strings.TrimSpace(n.Get("deviceid"))
+	if deviceID == "" && len(parts) >= 5 {
+		deviceID = strings.TrimSpace(parts[4])
+	}
+
 	user, err := c.srv.st.VerifyPassword(login, password)
 	if err != nil {
-		c.srv.Log.Printf("auth failed user=%q remote=%s", login, c.nc.RemoteAddr())
+		c.srv.Log.Printf("auth failed user=%q remote=%s", login, c.remoteAddr())
 		c.saslFailure("not-authorized", "")
-		return
+		c.recordAuthFailure()
+		return false
 	}
+
+	userCopy := *user
+	c.stateMu.Lock()
 	c.authenticated = true
-	c.authUser = user
-	detail := loginDetail(c.srv.cfg, user)
-	// The official client reads the Detail attribute; older Outpost builds read
-	// chardata, so send both representations of the same settings string.
+	c.authUser = &userCopy
+	c.deviceID = deviceID
+	c.stateMu.Unlock()
+
+	detail := loginDetail(c.srv.cfg, user, deviceID)
+	// Official client reads Detail attribute; older clients read chardata.
 	_ = c.writeRaw(fmt.Sprintf(
 		`<success xmlns="urn:ietf:params:xml:ns:xmpp-sasl" Detail="%s">%s</success>`,
 		xmlstream.EscapeAttr(detail), xmlstream.EscapeText(detail),
 	))
+	return true
 }
 
 func sanitizeResource(s string) string {
@@ -96,28 +228,43 @@ func sanitizeResource(s string) string {
 		return "om"
 	}
 	var b strings.Builder
+	count := 0
 	for _, r := range s {
+		if r == utf8.RuneError || r < 0x20 || r == 0x7f {
+			continue
+		}
 		switch r {
-		case ' ', '\t', '\r', '\n', '/', '<', '>', '&', '"', '\'':
+		case ' ', '\t', '\r', '\n', '/', '<', '>', '&', '"', '\'', '^', '|':
 			continue
 		default:
+			if count >= 64 {
+				break
+			}
 			b.WriteRune(r)
+			count++
 		}
 	}
 	out := b.String()
 	if out == "" {
 		return "om"
 	}
-	if len(out) > 64 {
-		out = out[:64]
-	}
 	return out
 }
 
+func normalizeShow(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "chat", "away", "xa", "dnd":
+		return strings.ToLower(strings.TrimSpace(s))
+	default:
+		return ""
+	}
+}
+
 func (c *Conn) replyIQResult(req *xmlstream.Node, payload *xmlstream.Node) {
+	snap := c.snapshot()
 	r := xmlstream.New("iq", "type", "result", "id", req.Get("id"), "from", c.srv.cfg.Domain)
-	if c.fullJID != "" {
-		r.Set("to", c.fullJID)
+	if snap.fullJID != "" {
+		r.Set("to", snap.fullJID)
 	}
 	if payload != nil {
 		r.AddChild(payload)
@@ -126,18 +273,20 @@ func (c *Conn) replyIQResult(req *xmlstream.Node, payload *xmlstream.Node) {
 }
 
 func (c *Conn) replyIQError(req *xmlstream.Node, errType, condition string) {
+	snap := c.snapshot()
 	e := xmlstream.New("iq", "type", "error", "id", req.Get("id"), "from", c.srv.cfg.Domain)
-	if c.fullJID != "" {
-		e.Set("to", c.fullJID)
+	if snap.fullJID != "" {
+		e.Set("to", snap.fullJID)
 	}
 	errNode := xmlstream.New("error", "type", errType)
-	errNode.AddChild(xmlstream.NewNS(condition, "urn:ietf:params:xml:ns:xmpp-stanzas"))
+	errNode.AddChild(xmlstream.NewNS(condition, nsStanzas))
 	e.AddChild(errNode)
 	_ = c.writeNode(e)
 }
 
 func (c *Conn) handleIQ(n *xmlstream.Node) {
-	if !c.authenticated {
+	snap := c.snapshot()
+	if !snap.authenticated {
 		return
 	}
 	typ := strings.ToLower(strings.TrimSpace(n.Get("type")))
@@ -161,7 +310,7 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 		case "query":
 			switch ch.Space {
 			case nsRoster:
-				if c.user == nil {
+				if !snap.bound || !snap.hasUser {
 					c.replyIQError(n, "auth", "not-authorized")
 					return
 				}
@@ -169,7 +318,7 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 					c.handleRosterGet(n, ch)
 					return
 				}
-				c.replyIQResult(n, nil)
+				c.replyIQError(n, "cancel", "service-unavailable")
 				return
 			case nsDiscoInfo:
 				if typ == "get" {
@@ -181,45 +330,45 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 					c.handleVersion(n)
 					return
 				}
-			case nsMucOwner:
-				if typ == "get" {
-					c.replyIQError(n, "cancel", "service-unavailable")
-					return
-				}
-				if typ == "set" {
-					c.replyIQError(n, "cancel", "service-unavailable")
-					return
-				}
-			case "http://jabber.org/protocol/si", "http://jabber.org/protocol/bytestreams":
-				// File transfer routing: addressed peer-to-peer IQs are relayed later.
-				// Until SI relay is implemented, silently drop addressed IQs and
-				// answer bare server queries with service-unavailable.
-				if strings.TrimSpace(n.Get("to")) == "" {
-					c.replyIQError(n, "cancel", "service-unavailable")
-					return
-				}
-				return
 			}
 		case "vcard":
-			if typ == "get" && c.user != nil {
-				c.handleVCardGet(n)
+			if !snap.bound || !snap.hasUser {
+				c.replyIQError(n, "auth", "not-authorized")
 				return
 			}
-			if typ == "set" && c.user != nil {
-				c.handleVCardSet(n)
+			if typ == "get" {
+				c.handleVCardGet(n, ch)
+				return
+			}
+			if typ == "set" {
+				c.handleVCardSet(n, ch)
 				return
 			}
 		}
 	}
 	if typ == "get" || typ == "set" {
-		c.replyIQResult(n, nil)
+		c.replyIQError(n, "cancel", "service-unavailable")
 	}
 }
 
 func (c *Conn) handleBind(iq, bindNode *xmlstream.Node) {
+	c.stateMu.Lock()
 	if c.authUser == nil {
+		c.stateMu.Unlock()
 		c.replyIQError(iq, "auth", "not-authorized")
 		return
+	}
+	if c.bound {
+		c.stateMu.Unlock()
+		c.replyIQError(iq, "cancel", "not-allowed")
+		return
+	}
+	u := *c.authUser
+	deviceID := c.deviceID
+	c.stateMu.Unlock()
+
+	if reqDev := strings.TrimSpace(iq.Get("deviceid")); reqDev != "" {
+		deviceID = reqDev
 	}
 	res := "om"
 	if r := bindNode.Child("resource"); r != nil {
@@ -227,26 +376,59 @@ func (c *Conn) handleBind(iq, bindNode *xmlstream.Node) {
 			res = sanitizeResource(s)
 		}
 	}
-	u := c.authUser
-	c.user = u
-	c.bareJID = c.srv.cfg.UserJID(u.ID)
+	bareJID := c.srv.cfg.UserJID(u.ID)
+	fullJID := bareJID + "/" + res
+	remoteLogout := strings.TrimSpace(iq.Get("remotelogout")) == "1"
+
+	// Atomically check for duplicate resources (or collect sessions to evict)
+	// and register the bound connection under Server.mu.
+	var toEvict []*Conn
+	c.srv.mu.Lock()
+	existing := c.srv.conns[u.ID]
+	for other := range existing {
+		if other == c {
+			continue
+		}
+		if remoteLogout {
+			toEvict = append(toEvict, other)
+			continue
+		}
+		if other.snapshot().resource == res {
+			c.srv.mu.Unlock()
+			c.replyIQError(iq, "cancel", "conflict")
+			return
+		}
+	}
+	if c.srv.conns[u.ID] == nil {
+		c.srv.conns[u.ID] = make(map[*Conn]struct{})
+	}
+	c.stateMu.Lock()
+	c.user = &u
+	c.bareJID = bareJID
 	c.resource = res
-	c.fullJID = c.bareJID + "/" + res
+	c.fullJID = fullJID
+	c.deviceID = deviceID
 	c.bound = true
-	c.srv.addConn(c)
+	c.stateMu.Unlock()
+	c.srv.conns[u.ID][c] = struct{}{}
+	c.srv.mu.Unlock()
+
+	for _, other := range toEvict {
+		other.Close()
+	}
 
 	jidNode := xmlstream.NewNS("jid", nsBind)
-	jidNode.Text = c.fullJID
+	jidNode.Text = fullJID
 	b := xmlstream.NewNS("bind", nsBind)
 	b.AddChild(jidNode)
 	reply := xmlstream.New("iq",
 		"type", "result",
 		"id", iq.Get("id"),
-		"from", c.bareJID,
-		"to", c.fullJID,
+		"from", bareJID,
+		"to", fullJID,
 		"sid", c.sessionID,
 		"nid", "0",
-		"deviceid", iq.Get("deviceid"),
+		"deviceid", deviceID,
 		"ismob", "0",
 	)
 	reply.AddChild(b)
@@ -254,16 +436,17 @@ func (c *Conn) handleBind(iq, bindNode *xmlstream.Node) {
 }
 
 func (c *Conn) handleRosterGet(iq, _ *xmlstream.Node) {
-	users, err := c.srv.st.ListUsers()
+	snap := c.snapshot()
+	users, err := c.srv.st.ListActiveUsers()
 	q := xmlstream.NewNS("query", nsRoster)
 	if err == nil {
 		for i := range users {
 			u := &users[i]
-			if u.ID == c.user.ID {
+			if u.ID == snap.user.ID {
 				continue
 			}
-			item := xmlstream.New("item",
-				"jid", c.srv.cfg.UserJID(u.ID),
+			item := xmlstream.NewNS("item", nsRoster,
+				"jid", c.srv.cfg.UserJID(u.ID)+"/om",
 				"name", u.DisplayName,
 				"subscription", "both",
 			)
@@ -276,23 +459,34 @@ func (c *Conn) handleRosterGet(iq, _ *xmlstream.Node) {
 			if u.Title != "" {
 				item.Set("title", u.Title)
 			}
-			if u.GroupName != "" {
-				g := xmlstream.New("group")
-				g.Text = u.GroupName
-				item.AddChild(g)
-			}
+			g := xmlstream.NewNS("group", nsRoster)
+			g.Text = u.GroupName
+			item.AddChild(g)
 			q.AddChild(item)
 		}
 	}
-	c.replyIQResult(iq, q)
+	nowUTC := time.Now().UTC().Format("2006-01-02 15:04:05")
+	reply := xmlstream.New("iq",
+		"type", "result",
+		"id", iq.Get("id"),
+		"from", c.srv.cfg.Domain,
+		"to", snap.fullJID,
+		"fullrefresh", "1",
+		"userupdateddate", nowUTC,
+		"groupupdateddate", nowUTC,
+		"refreshdate", nowUTC,
+	)
+	reply.AddChild(q)
+	_ = c.writeNode(reply)
 	c.sendPresenceSnapshot(iq.Get("minify") == "1", iq.Get("syncpersonalmessage") == "1")
 }
 
 func (c *Conn) sendPresenceSnapshot(minify, syncPmsg bool) {
+	snap := c.snapshot()
 	msg := xmlstream.New("message",
 		"type", "custom",
-		"to", c.fullJID,
-		"from", c.bareJID,
+		"to", snap.fullJID,
+		"from", snap.bareJID,
 		"mt", "5",
 		"cmd", "46",
 		"sid", c.sessionID,
@@ -309,76 +503,93 @@ func (c *Conn) sendPresenceSnapshot(minify, syncPmsg bool) {
 	_ = c.writeNode(msg)
 }
 
+func formatCmd46Record(snap connSnapshot) string {
+	pmsg := snap.status
+	if pmsg == "" {
+		pmsg = snap.user.PersonalMessage
+	}
+	full := presenceReplaceData(snap.bareJID) + "/" + presenceReplaceData(snap.resource)
+	return full + "^" + presenceReplaceData(snap.show) + "^" + presenceReplaceData(pmsg) + "^" + presenceReplaceData(snap.user.PhotoKey)
+}
+
 func (s *Server) presenceSnapshotBody(self *Conn) string {
+	selfSnap := self.snapshot()
 	all := s.allConns()
 	var recs []string
 	seen := map[int64]bool{}
 	for _, cn := range all {
-		if cn == self || !cn.available || cn.user == nil || cn.user.ID == self.user.ID {
+		if cn == self {
 			continue
 		}
-		if seen[cn.user.ID] {
+		snap := cn.snapshot()
+		if !snap.available || !snap.hasUser || snap.user.ID == selfSnap.user.ID {
 			continue
 		}
-		seen[cn.user.ID] = true
-		pmsg := cn.status
-		if pmsg == "" {
-			pmsg = cn.user.PersonalMessage
+		if seen[snap.user.ID] {
+			continue
 		}
-		recs = append(recs, cn.fullJID+"^"+cn.show+"^"+presenceReplaceData(pmsg)+"^"+cn.user.PhotoKey)
+		seen[snap.user.ID] = true
+		recs = append(recs, formatCmd46Record(snap))
 	}
-	selfPmsg := self.status
-	if selfPmsg == "" {
-		selfPmsg = self.user.PersonalMessage
-	}
-	recs = append(recs, self.fullJID+"^"+self.show+"^"+presenceReplaceData(selfPmsg)+"^"+self.user.PhotoKey)
+	recs = append(recs, formatCmd46Record(selfSnap))
 	return strings.Join(recs, "|")
 }
 
 func (s *Server) allConns() []*Conn {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	var out []*Conn
 	for _, m := range s.conns {
 		for c := range m {
 			out = append(out, c)
 		}
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].user.ID != out[j].user.ID {
-			return out[i].user.ID < out[j].user.ID
+	s.mu.Unlock()
+	type entry struct {
+		c   *Conn
+		uid int64
+	}
+	entries := make([]entry, len(out))
+	for i, c := range out {
+		entries[i] = entry{c: c, uid: c.snapshot().user.ID}
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		if entries[i].uid != entries[j].uid {
+			return entries[i].uid < entries[j].uid
 		}
-		return out[i].sessionID < out[j].sessionID
+		return entries[i].c.sessionID < entries[j].c.sessionID
 	})
+	for i, e := range entries {
+		out[i] = e.c
+	}
 	return out
 }
 
 func (c *Conn) handleDiscoInfo(n *xmlstream.Node) {
 	q := xmlstream.NewNS("query", nsDiscoInfo)
-	q.AddChild(xmlstream.New("identity", "category", "server", "type", "im", "name", c.srv.cfg.CompanyName))
+	q.AddChild(xmlstream.NewNS("identity", nsDiscoInfo, "category", "server", "type", "im", "name", c.srv.cfg.CompanyName))
 	for _, f := range []string{
 		nsDiscoInfo,
 		"http://jabber.org/protocol/disco#items",
 		"http://jabber.org/protocol/muc",
-		"jabber:iq:roster",
-		"jabber:iq:version",
-		"vcard-temp",
+		nsRoster,
+		nsVersion,
+		nsVCard,
 		nsPing,
 		"http://jabber.org/protocol/si",
 		"http://jabber.org/protocol/bytestreams",
 	} {
-		q.AddChild(xmlstream.New("feature", "var", f))
+		q.AddChild(xmlstream.NewNS("feature", nsDiscoInfo, "var", f))
 	}
 	c.replyIQResult(n, q)
 }
 
 func (c *Conn) handleVersion(n *xmlstream.Node) {
 	q := xmlstream.NewNS("query", nsVersion)
-	name := xmlstream.New("name")
+	name := xmlstream.NewNS("name", nsVersion)
 	name.Text = c.srv.cfg.CompanyName
-	ver := xmlstream.New("ver")
+	ver := xmlstream.NewNS("ver", nsVersion)
 	ver.Text = c.srv.cfg.ServerVersion
-	osNode := xmlstream.New("os")
+	osNode := xmlstream.NewNS("os", nsVersion)
 	osNode.Text = "Windows"
 	q.AddChild(name)
 	q.AddChild(ver)
@@ -386,50 +597,89 @@ func (c *Conn) handleVersion(n *xmlstream.Node) {
 	c.replyIQResult(n, q)
 }
 
-func (c *Conn) handleVCardGet(n *xmlstream.Node) {
-	target := c.user
+func (s *Server) liveUserStatus(uid int64) string {
+	for _, cn := range s.connsOf(uid) {
+		snap := cn.snapshot()
+		if snap.available {
+			if snap.show != "" {
+				return snap.show
+			}
+			return "Online"
+		}
+	}
+	return "F"
+}
+
+func (c *Conn) handleVCardGet(n, vcReq *xmlstream.Node) {
+	snap := c.snapshot()
+	target := &snap.user
 	if to := strings.TrimSpace(n.Get("to")); to != "" {
-		if id := numericUserID(bareOf(to)); id > 0 {
-			if u, err := c.srv.st.GetUserByID(id); err == nil {
-				target = u
+		bare, _, domain, _ := splitJID(to)
+		if domain != "" && !strings.EqualFold(domain, c.srv.cfg.Domain) {
+			c.replyIQError(n, "cancel", "item-not-found")
+			return
+		}
+		id := numericUserID(bare)
+		if id <= 0 {
+			c.replyIQError(n, "cancel", "item-not-found")
+			return
+		}
+		u, err := c.srv.st.GetActiveUserByID(id)
+		if err != nil {
+			c.replyIQError(n, "cancel", "item-not-found")
+			return
+		}
+		target = u
+	}
+
+	// <filter> inside <vCard> is an EXCLUSION list (OM.OMLinkServerPro.decompiled.cs:57733-57883).
+	excluded := map[string]bool{}
+	if vcReq != nil {
+		if flt := vcReq.Child("filter"); flt != nil {
+			for _, ch := range flt.Children {
+				excluded[strings.ToLower(ch.Local)] = true
 			}
 		}
 	}
+
 	vc := xmlstream.NewNS("vCard", nsVCard)
-	add := func(tag, value string) {
-		if value == "" {
+	add := func(tag, value string, omitEmpty bool) {
+		if excluded[strings.ToLower(tag)] {
 			return
 		}
-		ch := xmlstream.New(tag)
+		if omitEmpty && value == "" {
+			return
+		}
+		ch := xmlstream.NewNS(tag, nsVCard)
 		ch.Text = value
 		vc.AddChild(ch)
 	}
-	add("FN", target.DisplayName)
-	add("NICKNAME", target.DisplayName)
-	add("GROUPNAME", target.GroupName)
-	add("TITLE", target.Title)
-	if target.Email != "" {
-		em := xmlstream.New("EMAIL")
-		em.Text = target.Email
-		vc.AddChild(em)
-	}
-	add("MOBILE_PHONE", target.Phone)
-	add("PHOTOKEY", target.PhotoKey)
-	reply := xmlstream.New("iq", "type", "result", "id", n.Get("id"), "from", c.srv.cfg.UserJID(target.ID), "to", c.fullJID)
+	add("FN", target.DisplayName, true)
+	add("NICKNAME", target.DisplayName, true)
+	add("GENDER", target.Gender, false)
+	add("GROUPNAME", target.GroupName, true)
+	add("TITLE", target.Title, true)
+	add("EMAIL", target.Email, true)
+	add("MOBILE_PHONE", target.Phone, true)
+	add("USERNAME", target.Username, false)
+	add("USERSTATUS", c.srv.liveUserStatus(target.ID), false)
+	add("PHOTOKEY", target.PhotoKey, true)
+	add("PHOTO", target.PhotoData, true)
+
+	reply := xmlstream.New("iq",
+		"type", "result",
+		"id", n.Get("id"),
+		"from", c.srv.cfg.UserJID(target.ID),
+		"to", snap.fullJID,
+	)
 	reply.AddChild(vc)
 	_ = c.writeNode(reply)
 }
 
-func (c *Conn) handleVCardSet(n *xmlstream.Node) {
-	var vc *xmlstream.Node
-	for _, ch := range n.Children {
-		if strings.EqualFold(ch.Local, "vcard") {
-			vc = ch
-			break
-		}
-	}
-	if vc != nil && c.user != nil {
-		u := *c.user
+func (c *Conn) handleVCardSet(n, vc *xmlstream.Node) {
+	snap := c.snapshot()
+	if vc != nil && snap.hasUser {
+		u := snap.user
 		getText := func(tag string) (string, bool) {
 			for _, ch := range vc.Children {
 				if strings.EqualFold(ch.Local, tag) {
@@ -441,6 +691,9 @@ func (c *Conn) handleVCardSet(n *xmlstream.Node) {
 		if v, ok := getText("NICKNAME"); ok {
 			u.DisplayName = v
 		}
+		if v, ok := getText("GENDER"); ok {
+			u.Gender = v
+		}
 		if v, ok := getText("TITLE"); ok {
 			u.Title = v
 		}
@@ -450,105 +703,305 @@ func (c *Conn) handleVCardSet(n *xmlstream.Node) {
 		if v, ok := getText("MOBILE_PHONE"); ok {
 			u.Phone = v
 		}
-		if err := c.srv.st.UpdateProfile(u.ID, u.DisplayName, u.GroupName, u.Email, u.Phone, u.Title, u.PhotoKey, u.PersonalMessage); err == nil {
-			c.user = &u
-			c.authUser = &u
+		explicitPhotoKey := false
+		if v, ok := getText("PHOTOKEY"); ok {
+			u.PhotoKey = strings.TrimSpace(v)
+			explicitPhotoKey = true
+		}
+		if v, ok := getText("PHOTO"); ok {
+			v = strings.TrimSpace(v)
+			u.PhotoData = v
+			if !explicitPhotoKey {
+				if v == "" {
+					u.PhotoKey = ""
+				} else {
+					sum := sha256.Sum256([]byte(v))
+					u.PhotoKey = hex.EncodeToString(sum[:8])
+				}
+			}
+		}
+		if err := c.srv.st.UpdateProfile(u); err == nil {
+			c.srv.updateUserSnapshot(&u)
+			updatedSnap := c.snapshot()
+			if updatedSnap.available {
+				c.srv.broadcastProfileUpdate(c, updatedSnap)
+			}
 		}
 	}
 	c.replyIQResult(n, nil)
 }
 
 func (c *Conn) handlePresence(n *xmlstream.Node) {
-	if !c.bound || c.user == nil {
+	snap := c.snapshot()
+	if !snap.bound || !snap.hasUser {
 		return
 	}
 	to := strings.TrimSpace(n.Get("to"))
 	typ := strings.ToLower(strings.TrimSpace(n.Get("type")))
 	if to != "" {
-		// Directed presence (room joins, probes) is handled once rooms exist.
+		// Directed presence (room joins, probes) is handled in Phase 5.
 		return
 	}
-	available := typ != "unavailable"
+	if typ != "" && typ != "unavailable" && typ != "invisible" {
+		return
+	}
+
+	invisible := typ == "invisible"
+	available := typ == ""
 	show := ""
 	if sn := n.Child("show"); sn != nil {
-		show = strings.ToLower(strings.TrimSpace(sn.Text))
+		show = normalizeShow(sn.Text)
 	}
+	statusNode := n.Child("status")
+	priorityNode := n.Child("priority")
+
+	c.stateMu.Lock()
+	firstPresence := !c.offlineSent
 	statusChanged := false
-	if st := n.Child("status"); st != nil {
-		c.status = strings.TrimSpace(st.Text)
+	if statusNode != nil {
+		c.status = strings.TrimSpace(statusNode.Text)
 		statusChanged = true
+	} else if firstPresence && c.status == "" && c.user != nil && c.user.PersonalMessage != "" {
+		c.status = c.user.PersonalMessage
 	}
-	if pr := n.Child("priority"); pr != nil {
-		c.priority = strings.TrimSpace(pr.Text)
+	if priorityNode != nil {
+		c.priority = strings.TrimSpace(priorityNode.Text)
 	}
 	c.show = show
 	c.available = available
-	if statusChanged && available {
-		if err := c.srv.st.UpdatePersonalMessage(c.user.ID, c.status); err == nil {
-			c.user.PersonalMessage = c.status
+	c.invisible = invisible
+	newStatus := c.status
+	uid := c.user.ID
+	if statusChanged && (available || invisible) && c.user != nil {
+		c.user.PersonalMessage = newStatus
+	}
+	newSnap := c.snapshotLocked()
+	c.stateMu.Unlock()
+
+	if statusChanged && (available || invisible) {
+		if err := c.srv.st.UpdatePersonalMessage(uid, newStatus); err == nil {
+			if fresh, err := c.srv.st.GetUserByID(uid); err == nil {
+				c.srv.updateUserSnapshot(fresh)
+				newSnap = c.snapshot()
+			}
 		}
 	}
-	c.srv.broadcastPresence(c, available)
-	if available && !c.offlineSent {
-		c.offlineSent = true
-		c.flushOffline()
+
+	// Echo presence change to own other sessions.
+	c.srv.broadcastOwnPresence(c, newSnap)
+
+	// Broadcast to peers: available goes out immediately; unavailable/invisible
+	// only broadcasts unavailable if the user has no other available sessions.
+	if available {
+		c.srv.broadcastPresenceSnapshot(newSnap, true)
+	} else if !c.srv.hasAvailableSession(uid, c) {
+		c.srv.broadcastPresenceSnapshot(newSnap, false)
+	}
+
+	// On initial presence (available OR invisible), replay offline messages
+	// BEFORE marking the connection ready for live DM delivery.
+	if (available || invisible) && firstPresence {
+		c.drainOfflineAndMarkReady(uid)
 	}
 }
 
-// presenceNode builds a presence stanza from c for broadcast.
-func (c *Conn) presenceNode(available bool) *xmlstream.Node {
-	p := xmlstream.New("presence", "from", c.fullJID)
+func presenceNodeFromSnapshot(snap connSnapshot, available bool, invisibleEcho bool) *xmlstream.Node {
+	p := xmlstream.New("presence", "from", snap.fullJID)
+	if invisibleEcho {
+		p.Set("type", "invisible")
+		return p
+	}
 	if !available {
 		p.Set("type", "unavailable")
 		return p
 	}
-	if c.show != "" {
+	if snap.show != "" {
 		s := xmlstream.New("show")
-		s.Text = c.show
+		s.Text = snap.show
 		p.AddChild(s)
 	}
-	if c.status != "" {
+	if snap.status != "" {
 		s := xmlstream.New("status")
-		s.Text = c.status
+		s.Text = snap.status
 		p.AddChild(s)
 	}
-	if c.priority != "" {
+	if snap.priority != "" {
 		pr := xmlstream.New("priority")
-		pr.Text = c.priority
+		pr.Text = snap.priority
 		p.AddChild(pr)
+	}
+	if snap.user.PhotoKey != "" {
+		upd := xmlstream.NewNS("x", nsVCardUpdate)
+		ph := xmlstream.NewNS("photo", nsVCardUpdate)
+		ph.Text = snap.user.PhotoKey
+		upd.AddChild(ph)
+		p.AddChild(upd)
 	}
 	return p
 }
 
-func (s *Server) broadcastPresence(from *Conn, available bool) {
-	base := from.presenceNode(available)
-	for _, cn := range s.allConns() {
-		if cn == from || cn.user == nil || cn.user.ID == from.user.ID || !cn.available {
+func (s *Server) broadcastOwnPresence(from *Conn, snap connSnapshot) {
+	base := presenceNodeFromSnapshot(snap, snap.available, snap.invisible)
+	for _, cn := range s.connsOf(snap.user.ID) {
+		if cn == from {
+			continue
+		}
+		targetSnap := cn.snapshot()
+		if !targetSnap.ready && !targetSnap.bound {
 			continue
 		}
 		cp := base.Clone()
-		cp.Set("to", cn.fullJID)
+		cp.Set("to", targetSnap.fullJID)
 		_ = cn.writeNode(cp)
 	}
 }
 
-func (c *Conn) flushOffline() {
-	msgs, err := c.srv.st.TakeOffline(c.user.ID)
-	if err != nil || len(msgs) == 0 {
-		return
-	}
-	for _, m := range msgs {
-		node, err := xmlstream.Parse(m.Stanza)
-		if err != nil {
+func (s *Server) broadcastPresenceSnapshot(snap connSnapshot, available bool) {
+	base := presenceNodeFromSnapshot(snap, available, false)
+	for _, cn := range s.allConns() {
+		targetSnap := cn.snapshot()
+		if !targetSnap.hasUser || targetSnap.user.ID == snap.user.ID || !targetSnap.available {
 			continue
 		}
-		node.Set("to", c.fullJID)
-		_ = c.writeNode(node)
+		cp := base.Clone()
+		cp.Set("to", targetSnap.fullJID)
+		_ = cn.writeNode(cp)
 	}
 }
 
+func (s *Server) broadcastProfileUpdate(from *Conn, snap connSnapshot) {
+	base := presenceNodeFromSnapshot(snap, true, false)
+	base.Set("profile", "1")
+	for _, cn := range s.allConns() {
+		if cn == from {
+			continue
+		}
+		targetSnap := cn.snapshot()
+		if !targetSnap.hasUser || !targetSnap.available {
+			continue
+		}
+		cp := base.Clone()
+		cp.Set("to", targetSnap.fullJID)
+		_ = cn.writeNode(cp)
+	}
+}
+
+// drainOfflineAndMarkReady replays queued offline messages in FIFO order and
+// only marks the connection ready for live delivery once the queue is empty,
+// guaranteeing offline messages always arrive before live messages and are
+// deleted only after being queued for write.
+func (c *Conn) drainOfflineAndMarkReady(uid int64) {
+	for {
+		if c.isClosed() {
+			return
+		}
+		c.srv.offlineMu.Lock()
+		msgs, err := c.srv.st.ListOffline(uid)
+		if err != nil || len(msgs) == 0 {
+			c.stateMu.Lock()
+			c.offlineSent = true
+			c.ready = !c.closed
+			c.stateMu.Unlock()
+			c.srv.offlineMu.Unlock()
+			return
+		}
+		c.srv.offlineMu.Unlock()
+
+		snap := c.snapshot()
+		sentIDs := make([]int64, 0, len(msgs))
+		writeFailed := false
+		for _, m := range msgs {
+			node, err := xmlstream.Parse(m.Stanza)
+			if err != nil {
+				// Drop corrupted row so it cannot poison future logins.
+				sentIDs = append(sentIDs, m.Seq)
+				continue
+			}
+			node.Set("to", snap.fullJID)
+			stamp := m.CreatedAt
+			if stamp == "" {
+				stamp = time.Now().UTC().Format(time.RFC3339)
+			}
+			node.Set("dt", stamp)
+			if node.Child("delay") == nil {
+				delay := xmlstream.NewNS("delay", nsDelay, "from", c.srv.cfg.Domain, "stamp", stamp)
+				node.AddChild(delay)
+			}
+			if err := c.writeNode(node); err != nil {
+				writeFailed = true
+				break
+			}
+			sentIDs = append(sentIDs, m.Seq)
+		}
+		if len(sentIDs) > 0 {
+			_ = c.srv.st.DeleteOfflineIDs(uid, sentIDs)
+		}
+		if writeFailed {
+			return
+		}
+	}
+}
+
+func findXEvent(n *xmlstream.Node) *xmlstream.Node {
+	for _, ch := range n.Children {
+		if strings.EqualFold(ch.Local, "x") && strings.EqualFold(ch.Space, nsXEvent) {
+			return ch
+		}
+	}
+	return nil
+}
+
+func isOwnEchoEvent(xEvent *xmlstream.Node) bool {
+	if xEvent == nil {
+		return false
+	}
+	for _, tag := range []string{"displayed", "acknowledge", "acknowledged", "reacted", "voted"} {
+		if xEvent.Child(tag) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func isDeliveryReceiptEvent(xEvent *xmlstream.Node) bool {
+	if xEvent == nil {
+		return false
+	}
+	for _, tag := range []string{"delivered", "serverdelivered", "composing"} {
+		if xEvent.Child(tag) != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Conn) sendServerDelivered(req *xmlstream.Node, self connSnapshot, recipientBare string) {
+	msgID := strings.TrimSpace(req.Get("id"))
+	if rep := req.Child("replace"); rep != nil {
+		if rid := strings.TrimSpace(rep.Get("id")); rid != "" {
+			msgID = rid
+		}
+	}
+	rcpt := xmlstream.New("message",
+		"type", "chat",
+		"from", recipientBare,
+		"to", self.fullJID,
+	)
+	if mt := req.Get("mtable"); mt != "" {
+		rcpt.Set("mtable", mt)
+	}
+	ev := xmlstream.NewNS("x", nsXEvent)
+	ev.AddChild(xmlstream.NewNS("serverdelivered", nsXEvent))
+	idNode := xmlstream.NewNS("id", nsXEvent)
+	idNode.Text = msgID
+	ev.AddChild(idNode)
+	rcpt.AddChild(ev)
+	_ = c.writeNode(rcpt)
+}
+
 func (c *Conn) handleMessage(n *xmlstream.Node) {
-	if !c.bound || c.user == nil {
+	self := c.snapshot()
+	if !self.bound || !self.hasUser {
 		return
 	}
 	to := strings.TrimSpace(n.Get("to"))
@@ -558,48 +1011,89 @@ func (c *Conn) handleMessage(n *xmlstream.Node) {
 	}
 	bare, _, domain, res := splitJID(to)
 	if strings.Contains(strings.ToLower(domain), "conference.") {
-		// Group chat / rooms are implemented in the room subsystem.
+		// Group chat / rooms are implemented in Phase 5.
+		return
+	}
+	if domain == "" || !strings.EqualFold(domain, c.srv.cfg.Domain) {
 		return
 	}
 	targetID := numericUserID(bare)
 	if targetID <= 0 {
 		return
 	}
-	clone := n.Clone()
-	clone.Set("from", c.fullJID)
-	clone.Del("to")
 
-	delivered := false
-	for _, rc := range c.srv.connsOf(targetID) {
-		if rc == c {
-			continue
+	msgType := strings.ToLower(strings.TrimSpace(n.Get("type")))
+	bodyNode := n.Child("body")
+	hasBody := bodyNode != nil && bodyNode.Text != ""
+	xEvent := findXEvent(n)
+	hasReplace := n.Child("replace") != nil
+	hasCmdOrMT := n.Has("cmd") || n.Has("mt")
+
+	isEphemeralTyping := msgType == "chat" && !hasBody && xEvent == nil && !hasReplace && !hasCmdOrMT
+	isSkipOffline := isEphemeralTyping || (!hasBody && isDeliveryReceiptEvent(xEvent))
+	echoWithSessionID := isOwnEchoEvent(xEvent)
+
+	// Verify target user exists and is active before routing or receipting.
+	if targetID != self.user.ID {
+		if _, err := c.srv.st.GetActiveUserByID(targetID); err != nil {
+			return
 		}
-		if res != "" && !strings.EqualFold(rc.resource, res) {
-			continue
-		}
-		cp := clone.Clone()
-		cp.Set("to", rc.fullJID)
-		_ = rc.writeNode(cp)
-		delivered = true
 	}
-	if targetID == c.user.ID {
+
+	// Emit <serverdelivered/> receipt on non-empty chat messages.
+	if msgType == "chat" && hasBody && targetID != self.user.ID {
+		c.sendServerDelivered(n, self, bare)
+	}
+
+	clone := n.Clone()
+	clone.Set("from", self.fullJID)
+
+	deliverLive := func() bool {
+		delivered := false
+		for _, rc := range c.srv.connsOfReady(targetID) {
+			if rc == c {
+				continue
+			}
+			rcSnap := rc.snapshot()
+			if res != "" && rcSnap.resource != res {
+				continue
+			}
+			cp := clone.Clone()
+			cp.Set("to", rcSnap.fullJID)
+			if err := rc.writeNode(cp); err == nil {
+				delivered = true
+			}
+		}
+		return delivered
+	}
+
+	delivered := deliverLive()
+
+	if targetID == self.user.ID {
 		return
 	}
-	// Relay a copy to the sender's other sessions so multi-session clients stay in sync.
-	for _, sc := range c.srv.connsOf(c.user.ID) {
+
+	// Echo to sender's other sessions, preserving the original recipient 'to'.
+	for _, sc := range c.srv.connsOfReady(self.user.ID) {
 		if sc == c {
 			continue
 		}
 		cp := clone.Clone()
-		cp.Set("to", sc.fullJID)
+		cp.Set("to", to)
+		if echoWithSessionID {
+			cp.Set("sessionid", c.sessionID)
+		}
 		_ = sc.writeNode(cp)
 	}
-	if !delivered {
-		cp := clone.Clone()
-		cp.Set("to", bare)
-		_ = c.srv.st.QueueOffline(targetID, c.fullJID, cp.Serialize())
+
+	if !delivered && !isSkipOffline {
+		c.srv.offlineMu.Lock()
+		// Re-check under offlineMu in case target finished offline drain concurrently.
+		if !deliverLive() {
+			cp := clone.Clone()
+			cp.Set("to", bare)
+			_ = c.srv.st.QueueOffline(targetID, self.fullJID, cp.Serialize())
+		}
+		c.srv.offlineMu.Unlock()
 	}
 }
-
-var _ = store.ErrUserNotFound
-var _ = strconv.Itoa

@@ -18,16 +18,21 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-go@v5
         with:
-          go-version: "stable"
+          go-version-file: go.mod
 
       - name: Determine version
         id: v
         shell: bash
         run: |
+          FILE_VER="$(tr -d '[:space:]' < VERSION)"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
             TAG="${GITHUB_REF#refs/tags/}"
+            if [[ "${TAG}" != "v${FILE_VER}" ]]; then
+              echo "Tag ${TAG} does not match VERSION file v${FILE_VER}" >&2
+              exit 1
+            fi
           else
-            TAG="v$(tr -d '[:space:]' < VERSION)"
+            TAG="v${FILE_VER}"
           fi
           VERSION="${TAG#v}"
           IS_PRE="false"
@@ -36,8 +41,11 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
+      - name: Vet
+        run: go vet ./...
+
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
 
       - name: Build cross-platform binaries
         env:
@@ -60,12 +68,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.v.outputs.tag }}
           IS_PRE: ${{ steps.v.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
         shell: bash
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "release $TAG already exists"
             exit 0
           fi
-          ARGS=("$TAG" dist/outpost-server-* dist/SHA256SUMS.txt --title "Outpost Server ${TAG}" --generate-notes)
+          ARGS=("$TAG" dist/outpost-server-* dist/SHA256SUMS.txt --title "Outpost Server ${TAG}" --target "${TARGET_SHA}" --generate-notes)
           if [[ "$IS_PRE" == "true" ]]; then ARGS+=(--prerelease); fi
           gh release create "${ARGS[@]}"

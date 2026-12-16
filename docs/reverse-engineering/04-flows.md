@@ -10,14 +10,14 @@ our Go client. Anything not provable from those sources is marked **unknown**. R
 | --- | --- |
 | `S` | `C:\GithubRepos\REA-output\server-decompiled\OM.OMLinkServerPro\OM.OMLinkServerPro.decompiled.cs` |
 | `D` | `C:\GithubRepos\REA-output\server-decompiled\OM.OMLSDB\OM.OMLSDB.decompiled.cs` |
-| `A` | `C:\GithubRepos\REA-output\decompiled-om\OutputMessenger\OutputMessenger\Actions.cs` |
-| `CR` | `...\OutputMessenger\OutputMessenger\ChatRoom.cs` |
-| `FM` | `...\OutputMessenger\OutputMessenger\frmMain.cs` |
-| `SASL` | `...\decompiled-om\OM.Client\OM.Client\SaslHandler.cs` |
-| `XC` | `...\decompiled-om\OM.Client\OM.Client\XMPPClient.cs` |
-| `SC` | `...\OutputMessenger\OutputMessenger\SyncClientSettings.cs` |
-| `RPH`/`DPH` | `...\OutputMessenger\OutputMessenger\RoomProfileHelper.cs` / `DownloadProfileHelper.cs` |
-| `G` | `C:\GithubRepos\om-reciever\om-receiver\xmpp.go` |
+| `A` | `C:\GithubRepos\REA-output\decompiled-om-complete\OutputMessenger\OutputMessenger\Actions.cs` |
+| `CR` | `C:\GithubRepos\REA-output\decompiled-om-complete\OutputMessenger\OutputMessenger\ChatRoom.cs` |
+| `FM` | `C:\GithubRepos\REA-output\decompiled-om-complete\OutputMessenger\OutputMessenger\frmMain.cs` |
+| `SASL` | `C:\GithubRepos\REA-output\decompiled-om-complete\OM.Client\OM.Client\SaslHandler.cs` |
+| `XC` | `C:\GithubRepos\REA-output\decompiled-om-complete\OM.Client\OM.Client\XMPPClient.cs` |
+| `SC` | `C:\GithubRepos\REA-output\decompiled-om-complete\OutputMessenger\OutputMessenger\SyncClientSettings.cs` |
+| `RPH`/`DPH` | `C:\GithubRepos\REA-output\decompiled-om-complete\OutputMessenger\OutputMessenger\RoomProfileHelper.cs` / `DownloadProfileHelper.cs` |
+| `G` | `C:\GithubRepos\om-reciever\outpost-phoenix\xmpp.go` |
 
 The official product is one process that starts four logical roles (`MainListener.Start` `S:65234-65315`): the
 client-facing XMPP front ("AS": `ASListener` `S:9640-9692`, `ASActions` `S:7459`), the chat core ("CS":
@@ -26,12 +26,7 @@ client-facing XMPP front ("AS": `ASListener` `S:9640-9692`, `ASActions` `S:7459`
 connections are used when the matching `*Server` config key is empty (`S:9714-9724`). outpost-server can
 collapse all four into one process; the role notes below show where each rule lives.
 
-Ports (`LSConfigure` defaults, `S:65583-65614`): ApplicationPort 14121 (client XMPP), SSLApplicationPort 14119,
-plain-AS listen 14120 (`S:9950`), ContactPort 14133 (CS), LogPort 14132 (LS), SwitchingNonSSLPort 14135,
-SwitchingPort 14122 (TLS), SSLSwitchingPort 14118, WebAPIPort 14125. **Unknown/discrepancy:** the live capture
-in `OM-PROTOCOL.md` reached plaintext XMPP on 14121, while this assembly binds plain AS on 14120 and a
-TLS-capable listener on 14121 (`S:10032`). Treat the capture as truth; outpost-server should serve plaintext +
-STARTTLS on 14121.
+Ports (`LSConfigure` defaults, `S:65583-65614`): ApplicationPort 14121 (client XMPP, plain + STARTTLS, `isFullSSL=false`, `S:10032`), SSLApplicationPort 14119 (direct TLS, `isFullSSL=true`, `S:10094`), plain-AS listen 14120 (`S:9950`), ContactPort 14133 (CS), LogPort 14132 (LS), SwitchingNonSSLPort 14135, SwitchingPort 14122 (TLS), SSLSwitchingPort 14118, WebAPIPort 14125. Official `OM.Client` starts with `Constants.IS_FULL_SSL = true` and probes direct TLS on port 14121 with a 2-second timeout before falling back to plaintext + STARTTLS (`OM.Client.decompiled.cs:2417-2430,4461`). To avoid port collisions with Output Messenger Server (`14118-14135`), `outpost-server` defaults to `127.0.0.1:15121` (plain + STARTTLS).
 
 Server persistence (`D`, EF/SQLite `LSDb`, plus CSV/XML stores):
 
@@ -85,29 +80,8 @@ Server path:
    IP-range network id (`S:56796-56811`); login throttling (`S:56802-56814`); failure replies
    `LoginFailLocalUser` codes `A` (bad creds), `IP`, `T`, `S`, license limit, or `CE||Required Two Way
    Authentication` plus args email, code, `uid||deviceid||deviceinfo||keepmesignedin` (`S:56951-57018`).
-3. Success: CS sends `LoginChatServer` with an `^`-joined settings blob (`S:56857-56941`). Field map (0-based;
-   matches `FM:9970-10121` and `D:19951-20107`): 0 companyID, 1 userID, 2 userKey (`<uid>@a`), 3 loginName, 4
-   displayName, 5 groupName, 6 gender, 7 email, 8 mobilePhone, 9 personalMessage, 10 empty, 11 companyName, 12
-   role (A admin, M manager), 13 blockFile, 14 push keys + flattened client-settings field 0, 15-24 flattened
-   client settings (15 idle minutes, 16 change-password, 17 change-email/phone, 18 remote desktop, 19 voice, 20
-   video, 21 confidential, 22 display-mobile-online, 23 change-profile-picture, 24 disable-signout), 25 UTC now,
-   26 server version ("2.0.17"), 27 save-file-on-server, 28 buzz, 29 previous-groupchat-message, 30
-   serverless-communication, 31 save-log-on-server, 32 acknowledgement, 33 disallow-paste, 34 create-room, 35
-   edit/delete, 36 IP-range enabled, 37 networkID, 38 hide-profile, 39 display-all-tab, 40 chat-background, 41
-   SSL-VoIP, 42 record-voice, 43 disable-exit, 44 SSL-WebAPI, 45 WebAPI port, 46 manager-for-all, 47
-   log/file-storage-local, 48 deviceID, 49 accessKey, 50 notes, 51 donot-file-auto-download, 52 edit/delete
-   minutes, 53 disable-personal-message, 54 custom department names, 55 create-groupchat, 56 UTC offset, 57
-   workflow, 58 AI assistants, 59 group-video max, 60 live captions, 61 group-voice max, 62 archive log days, 63
-   archive file days, 64 photoKey.
-4. Front `CSConnection.LoginSuccessUser` (`S:6756-6903`) promotes the connection from `UnauthUser` to
-   `MultiUser`, parses `cid`/`uid`/`userKey`, applies reply attrs (`nid`, `deviceid`, `ismob`, `mobilekey`,
-   `sync`, `rsid`), then `MultiUser.UserAuthenticated` (`S:52555-52572`) sends `<success Detail='<^ blob>'
-   [mcnt='N']/>` (`mcnt` = pending push count for mobile) and resets the parser. Client reads the blob from the
-   **Detail attribute** (`SASL:186-193`). **Unknown:** serialized namespace of `<success>`; client library's
-   `Success` declares `Namespace=""` (`OM.Packet.protocol.stream\Success.cs`) while `OM-PROTOCOL.md` assumes the
-   SASL namespace; capture one login to settle. **Go gotcha:** `G:587` passes element text (`succ.Text`) to
-   `applyLoginSettings`; server writes the blob into the `Detail` attribute, so Go currently gets empty
-   settings; change Go to read the attribute.
+3. Success: CS sends `LoginChatServer` with a 65-field (`0..64`) `^`-joined settings blob (`S:56858-56921`). The official client requires at least 50 fields (`FM:10116-10122` indexes up to `49` unconditionally and throws `IndexOutOfRangeException` on length 49). Field map (0-based; matches `FM:9970-10122` and `D:19951-20107`): 0 companyID, 1 userID, 2 userKey (`<uid>@a`), 3 loginName, 4 displayName, 5 groupName, 6 gender, 7 email, 8 mobilePhone, 9 personalMessage, 10 empty, 11 companyName, 12 role (A admin, M manager), 13 blockFile, 14 push keys + flattened client-settings field 0, 15-24 flattened client settings (15 idle minutes, 16 change-password, 17 change-email/phone, 18 remote desktop, 19 voice, 20 video, 21 confidential, 22 display-mobile-online, 23 change-profile-picture, 24 disable-signout), 25 UTC now, 26 server assembly version (`3.0.16.0`), 27 save-file-on-server, 28 buzz, 29 previous-groupchat-message, 30 serverless-communication, 31 save-log-on-server, 32 acknowledgement, 33 disallow-paste, 34 create-room, 35 edit/delete, 36 IP-range enabled, 37 networkID, 38 hide-profile, 39 display-all-tab, 40 chat-background, 41 SSL-VoIP, 42 record-voice, 43 disable-exit, 44 SSL-WebAPI, 45 WebAPI port, 46 manager-for-all, 47 log/file-storage-local, 48 deviceID, 49 accessKey, 50 Title (stored as `notes` on server, read as `Title` on client), 51 donot-file-auto-download, 52 edit/delete minutes, 53 disable-personal-message, 54 custom department names, 55 create-groupchat, 56 UTC offset, 57 workflow, 58 AI assistants, 59 group-video max, 60 live captions, 61 group-voice max, 62 archive log days, 63 archive file days, 64 photoKey.
+4. Front `CSConnection.LoginSuccessUser` (`S:6756-6903`) promotes the connection from `UnauthUser` to `MultiUser`, parses `cid`/`uid`/`userKey`, applies reply attrs (`nid`, `deviceid`, `ismob`, `mobilekey`, `sync`, `rsid`), then `MultiUser.UserAuthenticated` (`S:52555-52572`) sends `<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl' Detail='<^ blob>' [mcnt='N']/>` (`mcnt` = pending push count for mobile; namespace set in `OM.Packet.decompiled.cs:8522-8529`) and resets the parser. Client reads the blob from the **Detail attribute** (`SASL:186-193`). Note for `outpost-phoenix\xmpp.go`: read `Detail` attribute first and fall back to chardata only if absent.
 5. Client reopens the stream (`SASL:193`) and binds. Failures produce `<failure
    xmlns='urn:ietf:params:xml:ns:xmpp-sasl'>` with `not-authorized` (bad creds) or `custom-error` with the text
    above (`S:56984-57017`, `SASL:195-208`).
@@ -140,9 +114,9 @@ Server path:
   refresh adds `manualrefresh='1'` `XC:726-746`). Go sends empty dates, `minify='1'`, `syncpersonalmessage='1'`
   (`G:659-660`).
 - `RosterHandler` forwards to CS with `sid` (`S:63582-63593`); CS `RosterUsers` (`S:58087-58418`) replies `<iq
-  type='result'><query xmlns='jabber:iq:roster'>` with `<item jid='<uid>@a' name='<display>' subscription='both'
-  [pk='<photoKey>'][hd='1'][pmsg='<personalMessage>'][group='<groupName>']/>` per favorite user
-  (`S:58294-58315`) and result attrs `fullrefresh`, `userupdateddate`, `groupupdateddate`, `refreshdate`
+  type='result'><query xmlns='jabber:iq:roster'>` with `<item jid='<uid>@a/om' name='<display>' subscription='both'
+  [pk='<photoKey>'][hd='1'][pmsg='<personalMessage>']><group><groupName></group></item>` per favorite user
+  (`S:58294-58315`; `<group>` is a child element, not an attribute) and result attrs `fullrefresh`, `userupdateddate`, `groupupdateddate`, `refreshdate`
   (`[usersasfile]`, `[manualrefresh]`) (`S:58354-58368`). (Client also consumes `pinmsg`, `rank`, `title` attrs
   if present, `A:358-375`; not emitted in this block — source unknown.) Then it sends the **cmd 46 snapshot**
   to the requester (`S:58370-58404`): `<message type='custom' mt='5' cmd='46' sid='<sid>'
@@ -446,8 +420,7 @@ stanzas carry `chatroom='1'`.
   (`G:3948-3984`). Front forwards GET/SET to CS (`S:63772-63786`); CS `SendUserProfile` (`S:57669-57940`)
   replies `<iq type='result' id from to><vCard xmlns='vcard-temp'>` with
   `<NICKNAME>displayName</NICKNAME><GENDER/><GROUPNAME/><MOBILE_PHONE/><EMAIL/><TITLE>notes</TITLE><USERNAME>systemUserName</USERNAME><HOSTNAME/><HOSTIP/><HOSTIP4/><USERSTATUS>F</USERSTATUS>[<PHOTOKEY>][<PHOTO>base64</PHOTO>]`
-  plus attrs `sid`, optional `gckey`, `remoteusername`, `err` when missing; fields printed only if the request
-  `<filter>` listed the tag (`S:57745-57914`). SET (`S:57530-57635`) reads `EMAIL`, `MOBILE_PHONE`, `TITLE`,
+  plus attrs `sid`, optional `gckey`, `remoteusername`, `err` when missing; `<filter>` is an **exclusion** list — any tag listed in `<filter>` is omitted from the response (`S:57733-57883`). SET (`S:57530-57635`) reads `EMAIL`, `MOBILE_PHONE`, `TITLE`,
   `USERNAME`, `HOSTNAME`, optional `<PHOTO>`; updates profile, broadcasts result to online users
   (`S:57609-57613`), may write `<PHOTO>` to `Photos\<cid>\<photoKey>.jpg` + `om_user_photo` (`S:57578-57607`).
 - **Personal message presence**: `<status>` updates `om_user_master.personal_message` (`S:59098-59100`).
@@ -530,7 +503,7 @@ One process + one store is enough; smallest handler set per client:
 
 (a) Official desktop client — login, DMs, room messages:
 1. Stream open/features (`PLAIN`, `register`, `starttls`; post-auth `bind`, `session`), SASL PLAIN decode →
-   `ValidateLogin` → `<success Detail='65-field blob'/>` (short arrays tolerated; defaults `FM:10030-10121`),
+   `ValidateLogin` → `<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl' Detail='65-field blob'/>` (official client requires >=50 fields, `FM:10116-10122`; official server sends 65 fields `0..64`, `S:56858-56921`),
    bind (reply JID + `sid`), session result.
 2. Roster result items (`jid`,`name`,`subscription='both'`,`group`,`pk`, optional `hd`/`pmsg`) + result attrs
    (`fullrefresh`, dates); `cmd 46` presence batch; `cmd 44` room list; initial presence + broadcast; `cmd 143`
@@ -546,9 +519,8 @@ One process + one store is enough; smallest handler set per client:
 5. History: `mt=15` log reply (`<message type='chat'>` rows + `cmd 61` end), starred (`mtype='star'` +
    `type='star'` rows + `cmd 61`); persist rows with fields in §5 / OM-STORAGE §3.
 
-(b) Our Outpost Go client (`G`):
-1. Same stream/SASL/bind/session/roster/presence path; must send `<success Detail=...>` (and fix `G:587` to read
-   `Detail`, not text) so settings parse; otherwise Go falls back to defaults.
+(b) Outpost Phoenix Go client (`outpost-phoenix\xmpp.go`, alias `G`):
+1. Same stream/SASL/bind/session/roster/presence path; server sends `<success xmlns='urn:ietf:params:xml:ns:xmpp-sasl' Detail=...>` (and `outpost-phoenix\xmpp.go` reads `Detail` first, falling back to chardata).
 2. Go expects: roster `<iq>` result, `cmd 46` batch, `cmd 44` room list, `cmd 151` GET reply, `cmd 114`
    room-photo broadcast, `cmd 74/89` replies, `type='star'` rows, room join presence broadcasts, `groupchat`
    messages with `fu`/`rname`/`chatroom`, empty `groupchat` typing echo, `<x>` event children, and SI IQ with
@@ -562,8 +534,6 @@ One process + one store is enough; smallest handler set per client:
 
 | Item | Where it bites |
 | --- | --- |
-| Exact `<success>` namespace and attribute spelling (`Detail`, `mcnt`) on wire | 1.2; capture port 14121 login |
-| Plain-vs-STARTTLS port mix 14120/14121 | §0; live capture overrides code defaults |
 | CSV log column order/folder names in `CsvLog.WriteLog` | §5 persistence if logs are imported/exported |
 | Groupfile multi-party relay beyond routing/cancel | §7 |
 | `cmd 143` GET when no stored settings exists (empty body vs defaults) | §6; official `SC:297-305` resends ADD when `syncdate` empty |

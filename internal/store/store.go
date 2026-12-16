@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -21,23 +22,32 @@ import (
 )
 
 var (
-	ErrUserExists   = errors.New("user already exists")
-	ErrUserNotFound = errors.New("user not found")
-	ErrBadPassword  = errors.New("invalid credentials")
+	ErrUserExists       = errors.New("user already exists")
+	ErrUserNotFound     = errors.New("user not found")
+	ErrBadPassword      = errors.New("invalid credentials")
+	ErrOfflineQueueFull = errors.New("offline message queue is full")
 )
 
-const pbkdf2Iterations = 120000
+const (
+	pbkdf2Iterations  = 600000
+	MaxOfflinePerUser = 5000
+	schemaVersion     = 2
+)
+
+var dummySalt = []byte("outpost-dummy-salt-v2")
 
 type User struct {
 	ID              int64
 	Username        string
 	DisplayName     string
 	GroupName       string
+	Gender          string
 	Email           string
 	Phone           string
 	Title           string
 	Role            string // "" member, "M" manager, "A" admin
 	PhotoKey        string
+	PhotoData       string // optional base64 photo payload from vCard SET
 	PersonalMessage string
 	IsActive        bool
 	CreatedAt       string
@@ -56,12 +66,29 @@ type Store struct {
 	mu sync.Mutex
 }
 
-func Open(path string) (*Store, error) {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return nil, err
+func sqliteDSN(path string) string {
+	if path == ":memory:" {
+		return ":memory:?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"
 	}
-	dsn := path + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
-	db, err := sql.Open("sqlite", dsn)
+	slash := filepath.ToSlash(path)
+	parts := strings.Split(slash, "/")
+	for i, p := range parts {
+		// Preserve Windows drive letter segment (e.g. "C:").
+		if i == 0 && len(p) == 2 && p[1] == ':' {
+			continue
+		}
+		parts[i] = url.PathEscape(p)
+	}
+	return "file:" + strings.Join(parts, "/") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+}
+
+func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return nil, err
+		}
+	}
+	db, err := sql.Open("sqlite", sqliteDSN(path))
 	if err != nil {
 		return nil, err
 	}
@@ -71,6 +98,9 @@ func Open(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	if path != ":memory:" {
+		_ = os.Chmod(path, 0o600)
+	}
 	return s, nil
 }
 
@@ -78,50 +108,180 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+func (s *Store) SchemaVersion() (int, error) {
+	var v int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&v); err != nil {
+		return 0, err
+	}
+	return v, nil
+}
+
+func (s *Store) hasColumn(table, column string) (bool, error) {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid int
+		var name, ctype string
+		var notnull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, column) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
+}
+
+func (s *Store) tableExists(table string) (bool, error) {
+	var name string
+	err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 func (s *Store) migrate() error {
-	stmts := []string{
-		`CREATE TABLE IF NOT EXISTS users (
+	cur, err := s.SchemaVersion()
+	if err != nil {
+		return err
+	}
+	if cur >= schemaVersion {
+		return nil
+	}
+
+	if cur < 1 {
+		if _, err := s.db.Exec(`CREATE TABLE IF NOT EXISTS users (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			username TEXT NOT NULL UNIQUE COLLATE NOCASE,
 			password_hash TEXT NOT NULL,
 			display_name TEXT NOT NULL DEFAULT '',
 			group_name TEXT NOT NULL DEFAULT '',
+			gender TEXT NOT NULL DEFAULT '',
 			email TEXT NOT NULL DEFAULT '',
 			phone TEXT NOT NULL DEFAULT '',
 			title TEXT NOT NULL DEFAULT '',
 			role TEXT NOT NULL DEFAULT '',
 			photo_key TEXT NOT NULL DEFAULT '',
+			photo_data TEXT NOT NULL DEFAULT '',
 			personal_message TEXT NOT NULL DEFAULT '',
 			is_active INTEGER NOT NULL DEFAULT 1,
 			created_at TEXT NOT NULL
-		)`,
-		`CREATE TABLE IF NOT EXISTS offline_messages (
-			seq INTEGER PRIMARY KEY AUTOINCREMENT,
-			to_user INTEGER NOT NULL,
-			from_jid TEXT NOT NULL DEFAULT '',
-			stanza TEXT NOT NULL,
-			created_at TEXT NOT NULL
-		)`,
-		`CREATE INDEX IF NOT EXISTS idx_offline_to_user ON offline_messages(to_user, seq)`,
+		)`); err != nil {
+			return err
+		}
+
+		// Rebuild legacy v0 offline_messages table if it existed without a foreign key.
+		offlineExists, err := s.tableExists("offline_messages")
+		if err != nil {
+			return err
+		}
+		if offlineExists {
+			tx, err := s.db.Begin()
+			if err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`CREATE TABLE offline_messages_new (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				to_user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				from_jid TEXT NOT NULL DEFAULT '',
+				stanza TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			)`); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if _, err := tx.Exec(`INSERT INTO offline_messages_new (seq, to_user, from_jid, stanza, created_at)
+				SELECT o.seq, o.to_user, o.from_jid, o.stanza, o.created_at
+				FROM offline_messages o
+				INNER JOIN users u ON u.id = o.to_user`); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if _, err := tx.Exec(`DROP TABLE offline_messages`); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if _, err := tx.Exec(`ALTER TABLE offline_messages_new RENAME TO offline_messages`); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_offline_to_user ON offline_messages(to_user, seq)`); err != nil {
+				_ = tx.Rollback()
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+		} else {
+			if _, err := s.db.Exec(`CREATE TABLE offline_messages (
+				seq INTEGER PRIMARY KEY AUTOINCREMENT,
+				to_user INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				from_jid TEXT NOT NULL DEFAULT '',
+				stanza TEXT NOT NULL,
+				created_at TEXT NOT NULL
+			)`); err != nil {
+				return err
+			}
+			if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_offline_to_user ON offline_messages(to_user, seq)`); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 1`); err != nil {
+			return err
+		}
+		cur = 1
 	}
-	for _, q := range stmts {
-		if _, err := s.db.Exec(q); err != nil {
+
+	if cur < 2 {
+		hasGender, err := s.hasColumn("users", "gender")
+		if err != nil {
+			return err
+		}
+		if !hasGender {
+			if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN gender TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+		hasPhotoData, err := s.hasColumn("users", "photo_data")
+		if err != nil {
+			return err
+		}
+		if !hasPhotoData {
+			if _, err := s.db.Exec(`ALTER TABLE users ADD COLUMN photo_data TEXT NOT NULL DEFAULT ''`); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 2`); err != nil {
 			return err
 		}
 	}
+
 	return nil
 }
 
 func hashPassword(password string) (string, error) {
+	return hashPasswordWithIterations(password, pbkdf2Iterations)
+}
+
+func hashPasswordWithIterations(password string, iter int) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	key, err := pbkdf2.Key(sha256.New, password, salt, pbkdf2Iterations, 32)
+	key, err := pbkdf2.Key(sha256.New, password, salt, iter, 32)
 	if err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", pbkdf2Iterations, base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
+	return fmt.Sprintf("pbkdf2-sha256$%d$%s$%s", iter, base64.RawStdEncoding.EncodeToString(salt), base64.RawStdEncoding.EncodeToString(key)), nil
 }
 
 func checkPassword(stored, password string) bool {
@@ -168,9 +328,9 @@ func (s *Store) CreateUser(u User, password string) (int64, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`INSERT INTO users (username, password_hash, display_name, group_name, email, phone, title, role, photo_key, personal_message, is_active, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
-		u.Username, hash, u.DisplayName, u.GroupName, u.Email, u.Phone, u.Title, u.Role, u.PhotoKey, u.PersonalMessage, time.Now().UTC().Format(time.RFC3339))
+	res, err := s.db.Exec(`INSERT INTO users (username, password_hash, display_name, group_name, gender, email, phone, title, role, photo_key, photo_data, personal_message, is_active, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+		u.Username, hash, u.DisplayName, u.GroupName, u.Gender, u.Email, u.Phone, u.Title, u.Role, u.PhotoKey, u.PhotoData, u.PersonalMessage, time.Now().UTC().Format(time.RFC3339))
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
 			return 0, ErrUserExists
@@ -181,6 +341,9 @@ func (s *Store) CreateUser(u User, password string) (int64, error) {
 }
 
 func (s *Store) SetPassword(login, password string) error {
+	if password == "" {
+		return errors.New("password is required")
+	}
 	u, err := s.GetUserByLogin(login)
 	if err != nil {
 		return err
@@ -189,16 +352,35 @@ func (s *Store) SetPassword(login, password string) error {
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	_, err = s.db.Exec(`UPDATE users SET password_hash = ? WHERE id = ?`, hash, u.ID)
 	return err
 }
 
-const userCols = `id, username, display_name, group_name, email, phone, title, role, photo_key, personal_message, is_active, created_at`
+func (s *Store) SetUserActive(id int64, active bool) error {
+	v := 0
+	if active {
+		v = 1
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	res, err := s.db.Exec(`UPDATE users SET is_active = ? WHERE id = ?`, v, id)
+	if err != nil {
+		return err
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrUserNotFound
+	}
+	return nil
+}
+
+const userCols = `id, username, display_name, group_name, gender, email, phone, title, role, photo_key, photo_data, personal_message, is_active, created_at`
 
 func scanUser(row interface{ Scan(dest ...any) error }) (*User, error) {
 	var u User
 	var active int
-	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.GroupName, &u.Email, &u.Phone, &u.Title, &u.Role, &u.PhotoKey, &u.PersonalMessage, &active, &u.CreatedAt)
+	err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.GroupName, &u.Gender, &u.Email, &u.Phone, &u.Title, &u.Role, &u.PhotoKey, &u.PhotoData, &u.PersonalMessage, &active, &u.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -216,6 +398,16 @@ func (s *Store) GetUserByID(id int64) (*User, error) {
 	return u, err
 }
 
+// GetActiveUserByID looks up an active user by numeric server id.
+func (s *Store) GetActiveUserByID(id int64) (*User, error) {
+	row := s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE id = ? AND is_active = 1`, id)
+	u, err := scanUser(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrUserNotFound
+	}
+	return u, err
+}
+
 // GetUserByLogin accepts a numeric id, a bare JID local part ("87" or "87@a"),
 // or a username. Usernames are matched case-insensitively.
 func (s *Store) GetUserByLogin(login string) (*User, error) {
@@ -224,10 +416,9 @@ func (s *Store) GetUserByLogin(login string) (*User, error) {
 	if login == "" {
 		return nil, ErrUserNotFound
 	}
-	// Full JID or user@domain suffix.
 	if at := strings.Index(login, "@"); at > 0 {
-		if _, err := strconv.ParseInt(login[:at], 10, 64); err == nil {
-			if u, err := s.GetUserByID(mustParseInt(login[:at])); err == nil {
+		if id, err := strconv.ParseInt(login[:at], 10, 64); err == nil {
+			if u, err := s.GetUserByID(id); err == nil {
 				return u, nil
 			}
 		}
@@ -246,17 +437,18 @@ func (s *Store) GetUserByLogin(login string) (*User, error) {
 	return u, err
 }
 
-func mustParseInt(s string) int64 {
-	v, _ := strconv.ParseInt(s, 10, 64)
-	return v
-}
-
 func (s *Store) VerifyPassword(login, password string) (*User, error) {
 	u, err := s.GetUserByLogin(login)
 	if err != nil {
+		// Run dummy PBKDF2 to equalize response timing against user enumeration.
+		_, _ = pbkdf2.Key(sha256.New, password, dummySalt, pbkdf2Iterations, 32)
+		if errors.Is(err, ErrUserNotFound) {
+			return nil, ErrBadPassword
+		}
 		return nil, err
 	}
 	if !u.IsActive {
+		_, _ = pbkdf2.Key(sha256.New, password, dummySalt, pbkdf2Iterations, 32)
 		return nil, ErrBadPassword
 	}
 	var hash string
@@ -270,7 +462,15 @@ func (s *Store) VerifyPassword(login, password string) (*User, error) {
 }
 
 func (s *Store) ListUsers() ([]User, error) {
-	rows, err := s.db.Query(`SELECT ` + userCols + ` FROM users ORDER BY id`)
+	return s.listUsersQuery(`SELECT ` + userCols + ` FROM users ORDER BY id`)
+}
+
+func (s *Store) ListActiveUsers() ([]User, error) {
+	return s.listUsersQuery(`SELECT ` + userCols + ` FROM users WHERE is_active = 1 ORDER BY id`)
+}
+
+func (s *Store) listUsersQuery(query string) ([]User, error) {
+	rows, err := s.db.Query(query)
 	if err != nil {
 		return nil, err
 	}
@@ -287,11 +487,11 @@ func (s *Store) ListUsers() ([]User, error) {
 }
 
 // UpdateProfile stores editable profile fields for a user.
-func (s *Store) UpdateProfile(id int64, displayName, groupName, email, phone, title, photoKey, personalMessage string) error {
+func (s *Store) UpdateProfile(u User) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, err := s.db.Exec(`UPDATE users SET display_name = ?, group_name = ?, email = ?, phone = ?, title = ?, photo_key = ?, personal_message = ? WHERE id = ?`,
-		displayName, groupName, email, phone, title, photoKey, personalMessage, id)
+	_, err := s.db.Exec(`UPDATE users SET display_name = ?, group_name = ?, gender = ?, email = ?, phone = ?, title = ?, photo_key = ?, photo_data = ?, personal_message = ? WHERE id = ?`,
+		u.DisplayName, u.GroupName, u.Gender, u.Email, u.Phone, u.Title, u.PhotoKey, u.PhotoData, u.PersonalMessage, u.ID)
 	return err
 }
 
@@ -306,42 +506,59 @@ func (s *Store) UpdatePersonalMessage(id int64, pm string) error {
 func (s *Store) QueueOffline(toUser int64, fromJID, stanza string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM offline_messages WHERE to_user = ?`, toUser).Scan(&count); err != nil {
+		return err
+	}
+	if count >= MaxOfflinePerUser {
+		return ErrOfflineQueueFull
+	}
 	_, err := s.db.Exec(`INSERT INTO offline_messages (to_user, from_jid, stanza, created_at) VALUES (?, ?, ?, ?)`,
 		toUser, fromJID, stanza, time.Now().UTC().Format(time.RFC3339))
 	return err
 }
 
-// TakeOffline returns and removes all queued stanzas for a user.
-func (s *Store) TakeOffline(toUser int64) ([]OfflineMessage, error) {
+// ListOffline returns all queued stanzas for a user in FIFO order without deleting them.
+func (s *Store) ListOffline(toUser int64) ([]OfflineMessage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	tx, err := s.db.Begin()
+	rows, err := s.db.Query(`SELECT seq, to_user, from_jid, stanza, created_at FROM offline_messages WHERE to_user = ? ORDER BY seq`, toUser)
 	if err != nil {
 		return nil, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.Query(`SELECT seq, to_user, from_jid, stanza, created_at FROM offline_messages WHERE to_user = ? ORDER BY seq`, toUser)
-	if err != nil {
-		return nil, err
-	}
+	defer rows.Close()
 	var out []OfflineMessage
 	for rows.Next() {
 		var m OfflineMessage
 		if err := rows.Scan(&m.Seq, &m.ToUser, &m.FromJID, &m.Stanza, &m.CreatedAt); err != nil {
-			rows.Close()
 			return nil, err
 		}
 		out = append(out, m)
 	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return nil, err
+	return out, rows.Err()
+}
+
+// DeleteOfflineIDs removes the specified queued message sequence IDs for a user.
+func (s *Store) DeleteOfflineIDs(toUser int64, seqs []int64) error {
+	if len(seqs) == 0 {
+		return nil
 	}
-	if _, err := tx.Exec(`DELETE FROM offline_messages WHERE to_user = ?`, toUser); err != nil {
-		return nil, err
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
+	defer func() { _ = tx.Rollback() }()
+	stmt, err := tx.Prepare(`DELETE FROM offline_messages WHERE to_user = ? AND seq = ?`)
+	if err != nil {
+		return err
 	}
-	return out, nil
+	defer stmt.Close()
+	for _, seq := range seqs {
+		if _, err := stmt.Exec(toUser, seq); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

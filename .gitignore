@@ -6,14 +6,19 @@
 *.syso
 *.test
 
-# Runtime data (never commit a live server's database)
+# Runtime data (never commit a live server's database or TLS key)
 /data/
+*.db
+*.db-wal
+*.db-shm
 *.db3
 *.db3-wal
 *.db3-shm
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
+tls.key
+tls.crt
 
 # OS & editor junk
 .DS_Store
