@@ -1,0 +1,22 @@
+# Build output
+/dist/
+/bin/
+*.exe
+*.dll
+*.syso
+*.test
+
+# Runtime data (never commit a live server's database)
+/data/
+*.db3
+*.db3-wal
+*.db3-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
