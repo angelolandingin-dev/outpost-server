@@ -1,0 +1,552 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Outpost Server</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- Auth / First-run Setup Shell -->
+  <main id="authScreen" class="auth-screen hidden" aria-label="Authentication">
+    <div class="auth-panel">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 1024 1024" width="24" height="24">
+            <path fill="currentColor" d="M 684 92 A 457 457 0 0 0 193 840 A 404 404 0 0 1 629 215 A 186 186 0 0 1 684 92 Z" />
+            <path fill="currentColor" d="M 601 255 A 358 358 0 1 0 520 962 A 444 444 0 0 0 937 365 A 186 186 0 0 1 874 401 A 348 348 0 0 1 543 856 A 276 276 0 1 1 571 305 Z" />
+            <path fill="currentColor" d="M 824 410 A 280 280 0 0 1 325 662 A 236 236 0 0 0 733 455 L 781 407 A 186 186 0 0 0 824 410 Z" />
+            <path fill="currentColor" fill-rule="evenodd" d="M 689 294 A 144 144 0 1 1 745 350 L 592 503 L 647 558 L 605 601 L 567 563 L 541 589 L 590 638 L 548 681 L 491 624 L 470 645 A 22 22 0 0 1 439 645 L 403 610 A 22 22 0 0 1 403 579 Z M 883 224 A 68 68 0 1 0 747 224 A 68 68 0 1 0 883 224 Z" />
+          </svg>
+        </div>
+        <div>
+          <h1 id="authHeading">Sign in to Outpost Server</h1>
+          <p id="authSubtext" class="muted">Administrator access required</p>
+        </div>
+      </div>
+
+      <div id="authError" class="alert alert-danger hidden" role="alert"></div>
+
+      <!-- Login Form -->
+      <form id="loginForm" class="stack-md hidden" novalidate>
+        <label class="field">
+          <span>Username</span>
+          <input id="loginUser" name="username" type="text" autocomplete="username" placeholder="admin" required />
+        </label>
+        <label class="field">
+          <span>Password</span>
+          <input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="Password" required />
+        </label>
+        <button id="loginSubmit" type="submit" class="btn btn-primary btn-full">Sign in</button>
+      </form>
+
+      <!-- First-Run Admin Setup Form -->
+      <form id="setupForm" class="stack-md hidden" novalidate>
+        <div class="field-row">
+          <label class="field">
+            <span>Admin username</span>
+            <input id="setupUser" name="username" type="text" autocomplete="username" value="admin" required />
+          </label>
+          <label class="field">
+            <span>Display name</span>
+            <input id="setupName" name="displayName" type="text" placeholder="Administrator" />
+          </label>
+        </div>
+        <label class="field">
+          <span>Password</span>
+          <input id="setupPass" name="password" type="password" autocomplete="new-password" placeholder="Choose a password" required />
+        </label>
+        <div class="field-row">
+          <label class="field">
+            <span>Server name</span>
+            <input id="setupCompany" name="companyName" type="text" value="Outpost Server" />
+          </label>
+          <label class="field">
+            <span>Department</span>
+            <input id="setupGroup" name="groupName" type="text" placeholder="Admin" />
+          </label>
+        </div>
+        <button id="setupSubmit" type="submit" class="btn btn-primary btn-full">Create admin &amp; continue</button>
+      </form>
+    </div>
+  </main>
+
+  <!-- Main Admin Console Shell -->
+  <div id="appShell" class="app-shell hidden">
+    <aside id="sidebar" class="sidebar" aria-label="Primary navigation">
+      <div class="sidebar-top">
+        <div class="brand-lockup">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 1024 1024" width="20" height="20">
+              <path fill="currentColor" d="M 684 92 A 457 457 0 0 0 193 840 A 404 404 0 0 1 629 215 A 186 186 0 0 1 684 92 Z" />
+              <path fill="currentColor" d="M 601 255 A 358 358 0 1 0 520 962 A 444 444 0 0 0 937 365 A 186 186 0 0 1 874 401 A 348 348 0 0 1 543 856 A 276 276 0 1 1 571 305 Z" />
+              <path fill="currentColor" d="M 824 410 A 280 280 0 0 1 325 662 A 236 236 0 0 0 733 455 L 781 407 A 186 186 0 0 0 824 410 Z" />
+              <path fill="currentColor" fill-rule="evenodd" d="M 689 294 A 144 144 0 1 1 745 350 L 592 503 L 647 558 L 605 601 L 567 563 L 541 589 L 590 638 L 548 681 L 491 624 L 470 645 A 22 22 0 0 1 439 645 L 403 610 A 22 22 0 0 1 403 579 Z M 883 224 A 68 68 0 1 0 747 224 A 68 68 0 1 0 883 224 Z" />
+            </svg>
+          </div>
+          <div class="brand-meta">
+            <span class="brand-title">Outpost Server</span>
+            <span id="sidebarVersion" class="brand-ver mono">v0.4.0</span>
+          </div>
+        </div>
+
+        <div class="server-pill-row">
+          <div class="server-status-pill" id="serverStatusPill">
+            <span class="dot" id="serverDot"></span>
+            <span id="serverStatusLabel">Running</span>
+          </div>
+          <button id="sidebarPowerBtn" type="button" class="btn btn-ghost btn-xs hidden" title="Start or stop server">Stop</button>
+        </div>
+      </div>
+
+      <nav class="nav-list">
+        <button type="button" class="nav-item active" data-view="overview">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1.5"/><rect x="14" y="3" width="7" height="5" rx="1.5"/><rect x="14" y="12" width="7" height="9" rx="1.5"/><rect x="3" y="16" width="7" height="5" rx="1.5"/></svg>
+          <span>Overview</span>
+        </button>
+        <button type="button" class="nav-item" data-view="users">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+          <span>Users</span>
+          <span id="navUsersCount" class="nav-count mono">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="rooms">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+          <span>Rooms</span>
+          <span id="navRoomsCount" class="nav-count mono">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="sessions">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>Sessions</span>
+          <span id="navSessionsCount" class="nav-count mono">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="settings">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span>Settings</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="sidebar-actions">
+          <button id="openWebAdminBtn" type="button" class="icon-btn hidden" title="Open Web Admin in browser" aria-label="Open Web Admin in browser">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+          </button>
+          <button id="themeToggleBtn" type="button" class="icon-btn" title="Switch light or dark theme" aria-label="Switch theme">
+            <svg id="themeIconSun" class="icon hidden" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+            <svg id="themeIconMoon" class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          </button>
+          <button id="logoutBtn" type="button" class="icon-btn hidden" title="Sign out" aria-label="Sign out">
+            <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+          </button>
+        </div>
+        <div class="admin-foot">
+          <span id="adminUserLabel" class="admin-user">admin</span>
+        </div>
+      </div>
+    </aside>
+
+    <div class="main-wrap">
+      <!-- Restart banner (only visible when config changed on a running server) -->
+      <div id="restartBanner" class="banner banner-warn hidden" role="status">
+        <span>Listener or TLS settings changed. Restart the server to apply them.</span>
+        <button id="restartServerBtn" type="button" class="btn btn-sm btn-primary">Restart server</button>
+      </div>
+
+      <!-- Mobile header -->
+      <header class="mobile-bar">
+        <button id="mobileMenuBtn" type="button" class="icon-btn" aria-label="Toggle navigation">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
+        </button>
+        <span class="brand-title">Outpost Server</span>
+      </header>
+
+      <main class="content">
+        <!-- VIEW: OVERVIEW -->
+        <section id="view-overview" class="view">
+          <div class="view-header">
+            <h1 id="overviewTitle">Overview</h1>
+            <div class="header-actions">
+              <button id="ovNewUserBtn" type="button" class="btn btn-primary">New user</button>
+              <button id="ovNewRoomBtn" type="button" class="btn btn-secondary">New room</button>
+            </div>
+          </div>
+
+          <!-- Compact connection strip -->
+          <div class="connect-strip">
+            <div class="connect-main">
+              <span class="connect-label">Phoenix connect address</span>
+              <div class="connect-addr-row">
+                <code id="ovConnectAddr" class="mono connect-addr">127.0.0.1:15121</code>
+                <button id="ovCopyAddrBtn" type="button" class="btn btn-ghost btn-xs">Copy</button>
+              </div>
+            </div>
+            <div class="connect-meta">
+              <div class="meta-pair">
+                <span class="meta-k">TLS</span>
+                <span id="ovTlsStatus" class="meta-v">STARTTLS</span>
+              </div>
+              <div class="meta-pair">
+                <span class="meta-k">Relay</span>
+                <span id="ovRelayAddr" class="meta-v mono">15122 / 15135</span>
+              </div>
+              <div class="meta-pair">
+                <span class="meta-k">Uptime</span>
+                <span id="ovUptime" class="meta-v mono">—</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Inline hairline metric rail -->
+          <div class="stat-rail" aria-label="Server counts">
+            <div class="stat-cell">
+              <span class="stat-k">Online sessions</span>
+              <span id="statSessions" class="stat-v mono">0</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-k">Active users</span>
+              <span id="statUsers" class="stat-v mono">0</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-k">Rooms</span>
+              <span id="statRooms" class="stat-v mono">0</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-k">Messages</span>
+              <span id="statMessages" class="stat-v mono">0</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-k">Offline queue</span>
+              <span id="statOffline" class="stat-v mono">0</span>
+            </div>
+            <div class="stat-cell">
+              <span class="stat-k">Disk used</span>
+              <span id="statDisk" class="stat-v mono">0 B</span>
+            </div>
+          </div>
+
+          <!-- Split live panels -->
+          <div class="overview-split">
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Connected clients</h2>
+                <button type="button" class="btn btn-ghost btn-xs" data-jump="sessions">View all</button>
+              </div>
+              <div id="ovSessionsList" class="compact-list"></div>
+            </div>
+
+            <div class="panel">
+              <div class="panel-head">
+                <h2>Server log</h2>
+                <button id="ovRefreshLogsBtn" type="button" class="btn btn-ghost btn-xs">Refresh</button>
+              </div>
+              <div id="ovLogTail" class="log-box mono" aria-live="polite"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW: USERS -->
+        <section id="view-users" class="view hidden">
+          <div class="view-header">
+            <h1>Users</h1>
+            <div class="header-actions">
+              <button id="usersNewBtn" type="button" class="btn btn-primary">New user</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="search-wrap">
+              <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="usersSearch" type="search" placeholder="Filter by name, login, or JID…" aria-label="Search users" />
+            </div>
+            <select id="usersGroupFilter" aria-label="Filter by department">
+              <option value="">All departments</option>
+            </select>
+            <select id="usersStatusFilter" aria-label="Filter by status">
+              <option value="all">All statuses</option>
+              <option value="active">Active</option>
+              <option value="disabled">Disabled</option>
+              <option value="online">Online now</option>
+            </select>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>JID</th>
+                  <th>Department</th>
+                  <th>Role</th>
+                  <th>Status</th>
+                  <th class="col-right">Sessions</th>
+                </tr>
+              </thead>
+              <tbody id="usersTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- VIEW: ROOMS -->
+        <section id="view-rooms" class="view hidden">
+          <div class="view-header">
+            <h1>Rooms</h1>
+            <div class="header-actions">
+              <button id="roomsNewBtn" type="button" class="btn btn-primary">New room</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div class="search-wrap">
+              <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="roomsSearch" type="search" placeholder="Filter by room name or key…" aria-label="Search rooms" />
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Room</th>
+                  <th>Key</th>
+                  <th>Members</th>
+                  <th>Policy</th>
+                  <th>Updated</th>
+                </tr>
+              </thead>
+              <tbody id="roomsTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- VIEW: SESSIONS & STORAGE -->
+        <section id="view-sessions" class="view hidden">
+          <div class="view-header">
+            <h1>Sessions &amp; Storage</h1>
+            <div class="header-actions">
+              <button id="sessionsRefreshBtn" type="button" class="btn btn-secondary">Refresh</button>
+            </div>
+          </div>
+
+          <div class="table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>User</th>
+                  <th>Full JID</th>
+                  <th>Presence</th>
+                  <th>Transport</th>
+                  <th>Remote IP</th>
+                  <th>Connected</th>
+                  <th class="col-right">Action</th>
+                </tr>
+              </thead>
+              <tbody id="sessionsTableBody"></tbody>
+            </table>
+          </div>
+
+          <div class="section-spacer">
+            <div class="section-head">
+              <h2>Storage &amp; offline queue</h2>
+              <div class="header-actions">
+                <button id="purgeFilesBtn" type="button" class="btn btn-ghost btn-sm">Purge offline files</button>
+                <button id="clearOfflineMsgsBtn" type="button" class="btn btn-ghost btn-sm">Clear offline queue</button>
+              </div>
+            </div>
+
+            <div class="stat-rail stat-rail-compact">
+              <div class="stat-cell">
+                <span class="stat-k">SQLite database</span>
+                <span id="storDbBytes" class="stat-v mono">0 B</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-k">Offline files</span>
+                <span id="storFilesBytes" class="stat-v mono">0 B</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-k">Photos</span>
+                <span id="storPhotosBytes" class="stat-v mono">0 B</span>
+              </div>
+              <div class="stat-cell">
+                <span class="stat-k">Queued stanzas</span>
+                <span id="storQueuedMsgs" class="stat-v mono">0</span>
+              </div>
+            </div>
+
+            <div id="offlineFilesWrap" class="table-wrap hidden">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Recipient</th>
+                    <th>Offer ID</th>
+                    <th>Size</th>
+                    <th>Expires</th>
+                  </tr>
+                </thead>
+                <tbody id="offlineFilesBody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- VIEW: SETTINGS -->
+        <section id="view-settings" class="view hidden">
+          <div class="view-header">
+            <h1>Settings</h1>
+          </div>
+
+          <form id="settingsForm" class="settings-form" novalidate>
+            <fieldset class="settings-group">
+              <legend>Network &amp; identity</legend>
+              <div class="field-row">
+                <label class="field">
+                  <span>Server name</span>
+                  <input id="cfgCompanyName" type="text" />
+                </label>
+                <label class="field">
+                  <span>XMPP domain</span>
+                  <input id="cfgDomain" type="text" class="mono" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>XMPP listen address</span>
+                  <input id="cfgListen" type="text" class="mono" placeholder="127.0.0.1:15121" />
+                </label>
+                <label class="field">
+                  <span>Web admin listen address</span>
+                  <input id="cfgAdminListen" type="text" class="mono" placeholder="127.0.0.1:15123" />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>File relay (TLS)</span>
+                  <input id="cfgRelayTLS" type="text" class="mono" placeholder="127.0.0.1:15122" />
+                </label>
+                <label class="field">
+                  <span>File relay (plain)</span>
+                  <input id="cfgRelayPlain" type="text" class="mono" placeholder="127.0.0.1:15135" />
+                </label>
+              </div>
+              <label class="field">
+                <span>Public host (optional LAN/DNS override)</span>
+                <input id="cfgPublicHost" type="text" class="mono" placeholder="Derived from listen address" />
+              </label>
+            </fieldset>
+
+            <fieldset class="settings-group">
+              <legend>Security &amp; TLS</legend>
+              <div class="check-stack">
+                <label class="check-row">
+                  <input id="cfgNoTLS" type="checkbox" />
+                  <span>Disable STARTTLS</span>
+                </label>
+                <label class="check-row">
+                  <input id="cfgRequireTLS" type="checkbox" />
+                  <span>Require STARTTLS on loopback</span>
+                </label>
+                <label class="check-row">
+                  <input id="cfgAllowInsecure" type="checkbox" />
+                  <span>Allow plaintext on non-loopback addresses</span>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Custom cert PEM path</span>
+                  <input id="cfgTLSCert" type="text" class="mono" placeholder="Auto self-signed when empty" />
+                </label>
+                <label class="field">
+                  <span>Custom key PEM path</span>
+                  <input id="cfgTLSKey" type="text" class="mono" placeholder="Auto self-signed when empty" />
+                </label>
+              </div>
+
+              <div id="tlsCard" class="cert-box">
+                <div class="cert-head">
+                  <span id="tlsSummary" class="cert-title">Self-signed certificate</span>
+                  <button id="regenTlsBtn" type="button" class="btn btn-ghost btn-xs">Regenerate</button>
+                </div>
+                <dl class="cert-grid">
+                  <div><dt>Subject</dt><dd id="tlsSubject" class="mono">—</dd></div>
+                  <div><dt>Expires</dt><dd id="tlsExpiry" class="mono">—</dd></div>
+                  <div class="span-2"><dt>SHA-256</dt><dd id="tlsFingerprint" class="mono break-all">—</dd></div>
+                </dl>
+              </div>
+            </fieldset>
+
+            <fieldset class="settings-group">
+              <legend>Storage &amp; limits</legend>
+              <div class="field-row">
+                <label class="field">
+                  <span>Max file size (MiB)</span>
+                  <input id="cfgMaxFileMB" type="number" min="1" max="4096" />
+                </label>
+                <label class="field">
+                  <span>Max photo size (MiB)</span>
+                  <input id="cfgMaxPhotoMB" type="number" min="1" max="100" />
+                </label>
+              </div>
+              <label class="check-row">
+                <input id="cfgNoRelay" type="checkbox" />
+                <span>Disable file relay listeners</span>
+              </label>
+              <div class="path-row">
+                <div>
+                  <span class="meta-k">Data directory</span>
+                  <code id="cfgDataDir" class="mono path-val">—</code>
+                </div>
+                <div class="header-actions">
+                  <button id="copyDataDirBtn" type="button" class="btn btn-ghost btn-xs">Copy</button>
+                  <button id="openDataDirBtn" type="button" class="btn btn-ghost btn-xs hidden">Open folder</button>
+                </div>
+              </div>
+            </fieldset>
+
+            <fieldset id="desktopSettingsGroup" class="settings-group hidden">
+              <legend>Desktop app</legend>
+              <div class="check-stack">
+                <label class="check-row">
+                  <input id="cfgAutoStartServer" type="checkbox" />
+                  <span>Start server automatically on launch</span>
+                </label>
+                <label class="check-row">
+                  <input id="cfgMinimizeToTray" type="checkbox" />
+                  <span>Keep running in system tray when closed</span>
+                </label>
+                <label class="check-row">
+                  <input id="cfgWinStartup" type="checkbox" />
+                  <span>Launch Outpost Server Manager when Windows starts</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div id="settingsSaveBar" class="save-bar hidden">
+              <span>Unsaved changes</span>
+              <div class="header-actions">
+                <button id="settingsResetBtn" type="button" class="btn btn-ghost btn-sm">Discard</button>
+                <button id="settingsSaveBtn" type="submit" class="btn btn-primary btn-sm">Save changes</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Slide-over Inspector Drawer (reused for Create/Edit User and Create/Edit Room) -->
+  <div id="drawerBackdrop" class="drawer-backdrop hidden" aria-hidden="true"></div>
+  <aside id="drawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer-head">
+      <h2 id="drawerTitle">Details</h2>
+      <button id="drawerCloseBtn" type="button" class="icon-btn" aria-label="Close panel">
+        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+      </button>
+    </div>
+    <div id="drawerBody" class="drawer-body"></div>
+  </aside>
+
+  <!-- Toast notifications -->
+  <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

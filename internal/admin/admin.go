@@ -1,0 +1,1538 @@
+// Package admin serves Outpost Server's embedded Web Admin API and UI.
+package admin
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode"
+
+	"github.com/angelolandingin-dev/outpost-server/internal/config"
+	"github.com/angelolandingin-dev/outpost-server/internal/server"
+	"github.com/angelolandingin-dev/outpost-server/internal/store"
+)
+
+const (
+	sessionCookieName = "outpost_admin_session"
+	sessionTTL        = 24 * time.Hour
+	csrfHeaderName    = "X-Requested-With"
+	csrfHeaderValue   = "outpost-admin"
+	desktopHeaderName = "X-Outpost-Desktop-Token"
+	maxJSONBodyBytes  = 1 << 20
+	rateLimitMax      = 10
+	rateLimitWindow   = 5 * time.Minute
+)
+
+// Options configures the embedded admin HTTP handler.
+type Options struct {
+	Version      string
+	Controller   *server.Controller
+	DesktopToken string
+}
+
+type handler struct {
+	version      string
+	ctrl         *server.Controller
+	desktopToken string
+	secret       []byte
+	limiter      *loginRateLimiter
+	mux          *http.ServeMux
+}
+
+type authUserDTO struct {
+	ID          int64  `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+	Role        string `json:"role"`
+	JID         string `json:"jid"`
+}
+
+type userDTO struct {
+	ID              int64  `json:"id"`
+	Username        string `json:"username"`
+	JID             string `json:"jid"`
+	DisplayName     string `json:"displayName"`
+	GroupName       string `json:"groupName"`
+	Role            string `json:"role"`
+	Email           string `json:"email"`
+	Phone           string `json:"phone"`
+	Title           string `json:"title"`
+	PersonalMessage string `json:"personalMessage"`
+	IsActive        bool   `json:"isActive"`
+	CreatedAt       string `json:"createdAt"`
+	Online          bool   `json:"online"`
+	SessionCount    int    `json:"sessionCount"`
+}
+
+type roomDTO struct {
+	Key         string `json:"key"`
+	Name        string `json:"name"`
+	PhotoKey    string `json:"photoKey"`
+	PinMessage  string `json:"pinMessage"`
+	AdminOnly   bool   `json:"adminOnly"`
+	AllowLeave  bool   `json:"allowLeave"`
+	CreatedBy   int64  `json:"createdBy"`
+	UpdatedAt   string `json:"updatedAt"`
+	IsActive    bool   `json:"isActive"`
+	MemberCount int    `json:"memberCount"`
+}
+
+type roomMemberDTO struct {
+	UserID      int64  `json:"userId"`
+	Username    string `json:"username"`
+	DisplayName string `json:"displayName"`
+	JID         string `json:"jid"`
+	Role        string `json:"role"`
+	Notify      bool   `json:"notify"`
+	IsActive    bool   `json:"isActive"`
+}
+
+type diskUsageDTO struct {
+	DBBytes     int64 `json:"dbBytes"`
+	FilesBytes  int64 `json:"filesBytes"`
+	PhotosBytes int64 `json:"photosBytes"`
+	TotalBytes  int64 `json:"totalBytes"`
+}
+
+type offlineFileDTO struct {
+	OfferID    string `json:"offerId"`
+	TargetUID  int64  `json:"targetUid"`
+	TargetName string `json:"targetName"`
+	Size       int64  `json:"size"`
+	CreatedAt  string `json:"createdAt"`
+	ExpiresAt  string `json:"expiresAt"`
+}
+
+// NewHandler returns an http.Handler serving the Admin REST API and embedded UI.
+func NewHandler(opts Options) http.Handler {
+	secret := make([]byte, 32)
+	if _, err := rand.Read(secret); err != nil {
+		panic("admin session secret: " + err.Error())
+	}
+	ver := strings.TrimSpace(opts.Version)
+	if ver == "" {
+		ver = "0.4.0"
+	}
+	h := &handler{
+		version:      ver,
+		ctrl:         opts.Controller,
+		desktopToken: opts.DesktopToken,
+		secret:       secret,
+		limiter:      newLoginRateLimiter(rateLimitMax, rateLimitWindow),
+		mux:          http.NewServeMux(),
+	}
+	h.registerRoutes()
+	return h
+}
+
+// StartHTTPServer binds listenAddr and serves handler until ctx is cancelled or
+// the returned *http.Server is shut down.
+func StartHTTPServer(ctx context.Context, listenAddr string, h http.Handler) (net.Listener, *http.Server, error) {
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return nil, nil, err
+	}
+	srv := &http.Server{
+		Handler:           h,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			// Listener closed or fatal accept error; caller owns lifecycle logging.
+		}
+	}()
+	if ctx != nil {
+		go func() {
+			<-ctx.Done()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_ = srv.Shutdown(shutCtx)
+		}()
+	}
+	return ln, srv, nil
+}
+
+func (h *handler) registerRoutes() {
+	// Auth endpoints (public, CSRF-checked on state changes).
+	h.mux.HandleFunc("GET /api/auth/state", h.handleAuthState)
+	h.mux.HandleFunc("POST /api/auth/setup", h.handleAuthSetup)
+	h.mux.HandleFunc("POST /api/auth/login", h.handleAuthLogin)
+	h.mux.HandleFunc("POST /api/auth/logout", h.handleAuthLogout)
+
+	// Authenticated API endpoints.
+	h.mux.HandleFunc("GET /api/status", h.requireAuth(h.handleStatus))
+	h.mux.HandleFunc("POST /api/server/start", h.requireAuth(h.handleServerStart))
+	h.mux.HandleFunc("POST /api/server/stop", h.requireAuth(h.handleServerStop))
+	h.mux.HandleFunc("POST /api/server/restart", h.requireAuth(h.handleServerRestart))
+	h.mux.HandleFunc("GET /api/logs", h.requireAuth(h.handleLogs))
+
+	h.mux.HandleFunc("GET /api/users", h.requireAuth(h.handleListUsers))
+	h.mux.HandleFunc("POST /api/users", h.requireAuth(h.handleCreateUser))
+	h.mux.HandleFunc("PUT /api/users/{id}", h.requireAuth(h.handleUpdateUser))
+	h.mux.HandleFunc("POST /api/users/{id}/password", h.requireAuth(h.handleResetPassword))
+	h.mux.HandleFunc("POST /api/users/{id}/kick", h.requireAuth(h.handleKickUser))
+	h.mux.HandleFunc("DELETE /api/users/{id}", h.requireAuth(h.handleDeleteUser))
+
+	h.mux.HandleFunc("GET /api/rooms", h.requireAuth(h.handleListRooms))
+	h.mux.HandleFunc("POST /api/rooms", h.requireAuth(h.handleCreateRoom))
+	h.mux.HandleFunc("GET /api/rooms/{key}", h.requireAuth(h.handleGetRoom))
+	h.mux.HandleFunc("PUT /api/rooms/{key}", h.requireAuth(h.handleUpdateRoom))
+	h.mux.HandleFunc("DELETE /api/rooms/{key}", h.requireAuth(h.handleDeleteRoom))
+
+	h.mux.HandleFunc("GET /api/sessions", h.requireAuth(h.handleListSessions))
+	h.mux.HandleFunc("DELETE /api/sessions/{sid}", h.requireAuth(h.handleDeleteSession))
+
+	h.mux.HandleFunc("GET /api/storage", h.requireAuth(h.handleStorage))
+	h.mux.HandleFunc("POST /api/storage/purge-offline-files", h.requireAuth(h.handlePurgeOfflineFiles))
+	h.mux.HandleFunc("POST /api/storage/clear-offline-messages", h.requireAuth(h.handleClearOfflineMessages))
+
+	h.mux.HandleFunc("GET /api/config", h.requireAuth(h.handleGetConfig))
+	h.mux.HandleFunc("PUT /api/config", h.requireAuth(h.handleUpdateConfig))
+	h.mux.HandleFunc("POST /api/tls/regenerate", h.requireAuth(h.handleRegenerateTLS))
+
+	// Fallback for unknown /api/* paths so they return JSON 404 instead of static UI.
+	h.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "endpoint not found")
+	})
+
+	// Embedded static UI assets.
+	fileServer := http.FileServer(http.FS(uiSubFS()))
+	h.mux.Handle("/", fileServer)
+}
+
+func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Frame-Options", "DENY")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+
+	isAPI := strings.HasPrefix(r.URL.Path, "/api/")
+	if isAPI {
+		w.Header().Set("Cache-Control", "no-store")
+		if isMutatingMethod(r.Method) && !h.hasValidCSRF(r) {
+			writeError(w, http.StatusForbidden, "missing or invalid CSRF header")
+			return
+		}
+	}
+	h.mux.ServeHTTP(w, r)
+}
+
+func isMutatingMethod(method string) bool {
+	switch method {
+	case http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (h *handler) isDesktopRequest(r *http.Request) bool {
+	if h.desktopToken == "" {
+		return false
+	}
+	got := r.Header.Get(desktopHeaderName)
+	if len(got) != len(h.desktopToken) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(h.desktopToken)) == 1
+}
+
+func (h *handler) hasValidCSRF(r *http.Request) bool {
+	if h.isDesktopRequest(r) {
+		return true
+	}
+	return r.Header.Get(csrfHeaderName) == csrfHeaderValue
+}
+
+func (h *handler) resolveAuth(r *http.Request) (user *store.User, desktopMode bool, needsSetup bool, err error) {
+	st := h.ctrl.Store()
+	hasAdmin, err := st.HasAdminUser()
+	if err != nil {
+		return nil, false, false, err
+	}
+	desktopMode = h.isDesktopRequest(r)
+	if !hasAdmin {
+		return nil, desktopMode, true, nil
+	}
+	if desktopMode {
+		adminUser, err := st.FirstActiveAdmin()
+		if err != nil {
+			return nil, true, false, err
+		}
+		return adminUser, true, false, nil
+	}
+	uid, ok := h.verifySessionCookie(r)
+	if !ok {
+		return nil, false, false, nil
+	}
+	u, err := st.GetActiveUserByID(uid)
+	if err != nil {
+		return nil, false, false, nil
+	}
+	if !strings.EqualFold(strings.TrimSpace(u.Role), "A") {
+		return nil, false, false, nil
+	}
+	return u, false, false, nil
+}
+
+type authedHandlerFunc func(w http.ResponseWriter, r *http.Request, adminUser *store.User)
+
+func (h *handler) requireAuth(next authedHandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		u, _, needsSetup, err := h.resolveAuth(r)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "authentication check failed")
+			return
+		}
+		if needsSetup || u == nil {
+			writeError(w, http.StatusUnauthorized, "authentication required")
+			return
+		}
+		next(w, r, u)
+	}
+}
+
+func (h *handler) issueSessionCookie(w http.ResponseWriter, uid int64) {
+	exp := time.Now().UTC().Add(sessionTTL).Unix()
+	nonceBytes := make([]byte, 12)
+	_, _ = rand.Read(nonceBytes)
+	payload := strconv.FormatInt(uid, 10) + "|" + strconv.FormatInt(exp, 10) + "|" + hex.EncodeToString(nonceBytes)
+	encPayload := base64.RawURLEncoding.EncodeToString([]byte(payload))
+	mac := h.signPayload(encPayload)
+	val := encPayload + "." + base64.RawURLEncoding.EncodeToString(mac)
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    val,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+}
+
+func (h *handler) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     sessionCookieName,
+		Value:    "",
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+		MaxAge:   -1,
+	})
+}
+
+func (h *handler) signPayload(encPayload string) []byte {
+	mac := hmac.New(sha256.New, h.secret)
+	_, _ = mac.Write([]byte(encPayload))
+	return mac.Sum(nil)
+}
+
+func (h *handler) verifySessionCookie(r *http.Request) (int64, bool) {
+	c, err := r.Cookie(sessionCookieName)
+	if err != nil || c == nil || c.Value == "" {
+		return 0, false
+	}
+	encPayload, encSig, ok := strings.Cut(c.Value, ".")
+	if !ok || encPayload == "" || encSig == "" {
+		return 0, false
+	}
+	gotSig, err := base64.RawURLEncoding.DecodeString(encSig)
+	if err != nil {
+		return 0, false
+	}
+	wantSig := h.signPayload(encPayload)
+	if !hmac.Equal(gotSig, wantSig) {
+		return 0, false
+	}
+	rawPayload, err := base64.RawURLEncoding.DecodeString(encPayload)
+	if err != nil {
+		return 0, false
+	}
+	parts := strings.Split(string(rawPayload), "|")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	uid, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || uid <= 0 {
+		return 0, false
+	}
+	exp, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || time.Now().UTC().Unix() >= exp {
+		return 0, false
+	}
+	return uid, true
+}
+
+func (h *handler) toAuthUserDTO(u *store.User) *authUserDTO {
+	if u == nil {
+		return nil
+	}
+	cfg := h.ctrl.Config()
+	return &authUserDTO{
+		ID:          u.ID,
+		Username:    u.Username,
+		DisplayName: u.DisplayName,
+		Role:        u.Role,
+		JID:         cfg.UserJID(u.ID),
+	}
+}
+
+// --- Auth handlers ---
+
+func (h *handler) handleAuthState(w http.ResponseWriter, r *http.Request) {
+	u, desktopMode, needsSetup, err := h.resolveAuth(r)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp := map[string]any{
+		"needsSetup":    needsSetup,
+		"authenticated": u != nil,
+		"desktopMode":   desktopMode,
+		"version":       h.version,
+	}
+	if u != nil {
+		resp["user"] = h.toAuthUserDTO(u)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *handler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
+	st := h.ctrl.Store()
+	hasAdmin, err := st.HasAdminUser()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if hasAdmin {
+		writeError(w, http.StatusConflict, "administrator account already configured")
+		return
+	}
+	var req struct {
+		Username    string `json:"username"`
+		DisplayName string `json:"displayName"`
+		Password    string `json:"password"`
+		CompanyName string `json:"companyName"`
+		GroupName   string `json:"groupName"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Username = strings.TrimSpace(req.Username)
+	if req.Username == "" {
+		writeError(w, http.StatusBadRequest, "username is required")
+		return
+	}
+	if req.Password == "" {
+		writeError(w, http.StatusBadRequest, "password is required")
+		return
+	}
+	displayName := strings.TrimSpace(req.DisplayName)
+	if displayName == "" {
+		displayName = req.Username
+	}
+	id, err := st.CreateUser(store.User{
+		Username:    req.Username,
+		DisplayName: displayName,
+		GroupName:   strings.TrimSpace(req.GroupName),
+		Role:        "A",
+	}, req.Password)
+	if err != nil {
+		if errors.Is(err, store.ErrUserExists) {
+			writeError(w, http.StatusConflict, "username already exists")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if company := strings.TrimSpace(req.CompanyName); company != "" {
+		cur := h.ctrl.Config()
+		if company != cur.CompanyName {
+			cur.CompanyName = company
+			_, _ = h.ctrl.UpdateConfig(cur)
+		}
+	}
+	u, err := st.GetUserByID(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.issueSessionCookie(w, u.ID)
+	h.ctrl.Logf("info", "initial administrator %q created via admin setup", u.Username)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"ok":   true,
+		"user": h.toAuthUserDTO(u),
+	})
+}
+
+func (h *handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
+	ip := clientIP(r)
+	if !h.limiter.allow(ip) {
+		writeError(w, http.StatusTooManyRequests, "too many failed login attempts; try again later")
+		return
+	}
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Username) == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "username and password are required")
+		return
+	}
+	u, err := h.ctrl.Store().VerifyPassword(req.Username, req.Password)
+	if err != nil || u == nil || !u.IsActive || !strings.EqualFold(strings.TrimSpace(u.Role), "A") {
+		h.limiter.recordFailure(ip)
+		writeError(w, http.StatusUnauthorized, "invalid administrator credentials")
+		return
+	}
+	h.limiter.reset(ip)
+	h.issueSessionCookie(w, u.ID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":   true,
+		"user": h.toAuthUserDTO(u),
+	})
+}
+
+func (h *handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
+	h.clearSessionCookie(w)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Status & lifecycle handlers ---
+
+func (h *handler) buildStatusResponse() (map[string]any, error) {
+	cfg := h.ctrl.Config()
+	stats, err := h.ctrl.Store().Stats()
+	if err != nil {
+		return nil, err
+	}
+	running := h.ctrl.Running()
+	srv := h.ctrl.Server()
+	var (
+		uptimeSec int64
+		startedAt string
+		sessions  []server.SessionInfo
+	)
+	if running && srv != nil {
+		uptimeSec = int64(srv.Uptime().Seconds())
+		if uptimeSec < 0 {
+			uptimeSec = 0
+		}
+		startedAt = srv.StartedAt().UTC().Format(time.RFC3339)
+		sessions = srv.ListSessions()
+	}
+	xmppListen := h.ctrl.ListenAddr()
+	connectHost := xmppListen
+	if pub := strings.TrimSpace(cfg.PublicHost); pub != "" {
+		if _, port, err := net.SplitHostPort(xmppListen); err == nil && port != "" {
+			connectHost = net.JoinHostPort(pub, port)
+		} else {
+			connectHost = pub
+		}
+	}
+	disk := measureDiskUsage(cfg)
+	groups := stats.Groups
+	if groups == nil {
+		groups = []string{}
+	}
+	return map[string]any{
+		"version":         h.version,
+		"companyName":     cfg.CompanyName,
+		"domain":          cfg.Domain,
+		"running":         running,
+		"canControl":      true,
+		"restartRequired": h.ctrl.RestartRequired(),
+		"xmppListen":      xmppListen,
+		"connectHost":     connectHost,
+		"adminListen":     cfg.AdminListen,
+		"relayEnabled":    !cfg.NoRelay,
+		"relayListen":     cfg.RelayListen,
+		"relayTlsListen":  cfg.RelayTLSListen,
+		"uptimeSeconds":   uptimeSec,
+		"startedAt":       startedAt,
+		"tls":             h.ctrl.TLSInfo(),
+		"stats": map[string]any{
+			"totalUsers":       stats.TotalUsers,
+			"activeUsers":      stats.ActiveUsers,
+			"adminUsers":       stats.AdminUsers,
+			"activeRooms":      stats.ActiveRooms,
+			"totalRooms":       stats.TotalRooms,
+			"totalMessages":    stats.TotalMessages,
+			"offlineMessages":  stats.OfflineMessages,
+			"offlineFiles":     stats.OfflineFiles,
+			"offlineFileBytes": stats.OfflineFileBytes,
+			"activeSessions":   len(sessions),
+			"groups":           groups,
+		},
+		"disk": disk,
+	}, nil
+}
+
+func (h *handler) handleStatus(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	resp, err := h.buildStatusResponse()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *handler) handleServerStart(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	if err := h.ctrl.Start(); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := h.buildStatusResponse()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *handler) handleServerStop(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := h.ctrl.Stop(ctx); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	resp, err := h.buildStatusResponse()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *handler) handleServerRestart(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := h.ctrl.Restart(ctx); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	resp, err := h.buildStatusResponse()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (h *handler) handleLogs(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	lines := h.ctrl.Logs()
+	if lines == nil {
+		lines = []server.LogEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"lines": lines})
+}
+
+// --- Users handlers ---
+
+func (h *handler) userSessionCounts() map[int64]int {
+	counts := make(map[int64]int)
+	if srv := h.ctrl.Server(); srv != nil {
+		for _, s := range srv.ListSessions() {
+			counts[s.UserID]++
+		}
+	}
+	return counts
+}
+
+func (h *handler) toUserDTO(u store.User, sessCount int) userDTO {
+	cfg := h.ctrl.Config()
+	return userDTO{
+		ID:              u.ID,
+		Username:        u.Username,
+		JID:             cfg.UserJID(u.ID),
+		DisplayName:     u.DisplayName,
+		GroupName:       u.GroupName,
+		Role:            u.Role,
+		Email:           u.Email,
+		Phone:           u.Phone,
+		Title:           u.Title,
+		PersonalMessage: u.PersonalMessage,
+		IsActive:        u.IsActive,
+		CreatedAt:       u.CreatedAt,
+		Online:          sessCount > 0,
+		SessionCount:    sessCount,
+	}
+}
+
+func (h *handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	users, err := h.ctrl.Store().ListUsers()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	counts := h.userSessionCounts()
+	out := make([]userDTO, 0, len(users))
+	for _, u := range users {
+		out = append(out, h.toUserDTO(u, counts[u.ID]))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"users": out})
+}
+
+func (h *handler) handleCreateUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	var req struct {
+		Username        string `json:"username"`
+		DisplayName     string `json:"displayName"`
+		Password        string `json:"password"`
+		GroupName       string `json:"groupName"`
+		Role            string `json:"role"`
+		Email           string `json:"email"`
+		Phone           string `json:"phone"`
+		Title           string `json:"title"`
+		PersonalMessage string `json:"personalMessage"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	role := strings.ToUpper(strings.TrimSpace(req.Role))
+	if role != "" && role != "M" && role != "A" {
+		writeError(w, http.StatusBadRequest, "invalid role: must be empty, M, or A")
+		return
+	}
+	id, err := h.ctrl.Store().CreateUser(store.User{
+		Username:        req.Username,
+		DisplayName:     req.DisplayName,
+		GroupName:       req.GroupName,
+		Role:            role,
+		Email:           req.Email,
+		Phone:           req.Phone,
+		Title:           req.Title,
+		PersonalMessage: req.PersonalMessage,
+	}, req.Password)
+	if err != nil {
+		if errors.Is(err, store.ErrUserExists) {
+			writeError(w, http.StatusConflict, "user already exists")
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	u, err := h.ctrl.Store().GetUserByID(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"user": h.toUserDTO(*u, 0)})
+}
+
+func (h *handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		DisplayName     string `json:"displayName"`
+		GroupName       string `json:"groupName"`
+		Role            string `json:"role"`
+		Email           string `json:"email"`
+		Phone           string `json:"phone"`
+		Title           string `json:"title"`
+		PersonalMessage string `json:"personalMessage"`
+		IsActive        *bool  `json:"isActive"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	existing, err := h.ctrl.Store().GetUserByID(id)
+	if err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	active := existing.IsActive
+	if req.IsActive != nil {
+		active = *req.IsActive
+	}
+	if err := h.ctrl.Store().UpdateUserAdmin(store.User{
+		ID:              id,
+		DisplayName:     req.DisplayName,
+		GroupName:       req.GroupName,
+		Role:            req.Role,
+		Email:           req.Email,
+		Phone:           req.Phone,
+		Title:           req.Title,
+		PersonalMessage: req.PersonalMessage,
+		IsActive:        active,
+	}); err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if strings.Contains(err.Error(), "last active admin") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if !active {
+		if srv := h.ctrl.Server(); srv != nil {
+			srv.DisconnectUser(id)
+		}
+	}
+	updated, err := h.ctrl.Store().GetUserByID(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	counts := h.userSessionCounts()
+	writeJSON(w, http.StatusOK, map[string]any{"user": h.toUserDTO(*updated, counts[id])})
+}
+
+func (h *handler) handleResetPassword(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var req struct {
+		Password string `json:"password"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if req.Password == "" {
+		writeError(w, http.StatusBadRequest, "password is required")
+		return
+	}
+	u, err := h.ctrl.Store().GetUserByID(id)
+	if err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := h.ctrl.Store().SetPassword(u.Username, req.Password); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (h *handler) handleKickUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	if _, err := h.ctrl.Store().GetUserByID(id); err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	disconnected := 0
+	if srv := h.ctrl.Server(); srv != nil {
+		disconnected = srv.DisconnectUser(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "disconnected": disconnected})
+}
+
+func (h *handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	var diskPaths []string
+	if files, err := h.ctrl.Store().ListOfflineFiles(); err == nil {
+		for _, f := range files {
+			if f.TargetUID == id && f.Path != "" {
+				diskPaths = append(diskPaths, f.Path)
+			}
+		}
+	}
+	if err := h.ctrl.Store().DeleteUser(id); err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		if strings.Contains(err.Error(), "last active admin") {
+			writeError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.DisconnectUser(id)
+	}
+	for _, p := range diskPaths {
+		_ = os.Remove(p)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Rooms handlers ---
+
+func toRoomDTO(r store.Room, memberCount int) roomDTO {
+	return roomDTO{
+		Key:         r.Key,
+		Name:        r.Name,
+		PhotoKey:    r.PhotoKey,
+		PinMessage:  r.PinMessage,
+		AdminOnly:   r.AdminOnly,
+		AllowLeave:  r.AllowLeave,
+		CreatedBy:   r.CreatedBy,
+		UpdatedAt:   r.UpdatedAt,
+		IsActive:    r.IsActive,
+		MemberCount: memberCount,
+	}
+}
+
+func (h *handler) toRoomMemberDTOs(members []store.RoomMember) []roomMemberDTO {
+	cfg := h.ctrl.Config()
+	users, _ := h.ctrl.Store().ListUsers()
+	byID := make(map[int64]store.User, len(users))
+	for _, u := range users {
+		byID[u.ID] = u
+	}
+	out := make([]roomMemberDTO, 0, len(members))
+	for _, m := range members {
+		u := byID[m.UserID]
+		dn := m.DisplayName
+		if dn == "" {
+			dn = u.DisplayName
+		}
+		out = append(out, roomMemberDTO{
+			UserID:      m.UserID,
+			Username:    u.Username,
+			DisplayName: dn,
+			JID:         cfg.UserJID(m.UserID),
+			Role:        m.Role,
+			Notify:      m.Notify,
+			IsActive:    m.IsActive,
+		})
+	}
+	return out
+}
+
+func (h *handler) handleListRooms(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	rooms, err := h.ctrl.Store().ListAllRooms()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]roomDTO, 0, len(rooms))
+	for _, rs := range rooms {
+		out = append(out, toRoomDTO(rs.Room, rs.MemberCount))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rooms": out})
+}
+
+func slugifyRoomLocal(name string) string {
+	var b strings.Builder
+	lastDash := false
+	for _, r := range strings.ToLower(strings.TrimSpace(name)) {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			b.WriteRune(r)
+			lastDash = false
+		} else if (r == ' ' || r == '-' || r == '_') && b.Len() > 0 && !lastDash {
+			b.WriteByte('-')
+			lastDash = true
+		}
+	}
+	slug := strings.Trim(b.String(), "-")
+	if slug == "" {
+		buf := make([]byte, 4)
+		_, _ = rand.Read(buf)
+		slug = "room-" + hex.EncodeToString(buf)
+	}
+	return slug
+}
+
+func (h *handler) handleCreateRoom(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
+	var req struct {
+		Key        string `json:"key"`
+		Name       string `json:"name"`
+		OwnerID    int64  `json:"ownerId"`
+		AdminOnly  bool   `json:"adminOnly"`
+		AllowLeave *bool  `json:"allowLeave"`
+		PinMessage string `json:"pinMessage"`
+		Members    []struct {
+			UserID int64  `json:"userId"`
+			Role   string `json:"role"`
+		} `json:"members"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		writeError(w, http.StatusBadRequest, "room name is required")
+		return
+	}
+	cfg := h.ctrl.Config()
+	confDomain := "conference." + strings.TrimSpace(cfg.Domain)
+	key := strings.ToLower(strings.TrimSpace(req.Key))
+	if key == "" {
+		baseSlug := slugifyRoomLocal(name)
+		key = baseSlug + "@" + confDomain
+		if existing, err := h.ctrl.Store().GetRoom(key); err == nil && existing != nil && existing.IsActive {
+			buf := make([]byte, 3)
+			_, _ = rand.Read(buf)
+			key = baseSlug + "-" + hex.EncodeToString(buf) + "@" + confDomain
+		}
+	} else if !strings.Contains(key, "@") {
+		key = key + "@" + confDomain
+	}
+	if strings.ContainsAny(key, ",|^ \t\r\n/") {
+		writeError(w, http.StatusBadRequest, "invalid room key")
+		return
+	}
+
+	ownerID := req.OwnerID
+	if ownerID <= 0 && adminUser != nil {
+		ownerID = adminUser.ID
+	}
+	if _, err := h.ctrl.Store().GetActiveUserByID(ownerID); err != nil {
+		writeError(w, http.StatusBadRequest, "owner must be an active user")
+		return
+	}
+
+	allowLeave := true
+	if req.AllowLeave != nil {
+		allowLeave = *req.AllowLeave
+	}
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	room := store.Room{
+		Key:        key,
+		Name:       name,
+		PinMessage: req.PinMessage,
+		AdminOnly:  req.AdminOnly,
+		AllowLeave: allowLeave,
+		CreatedBy:  ownerID,
+		UpdatedAt:  now,
+		IsActive:   true,
+	}
+	if err := h.ctrl.Store().CreateRoom(room, ownerID); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	memberList := []store.RoomMember{{RoomKey: key, UserID: ownerID, Role: "O", IsActive: true}}
+	seen := map[int64]bool{ownerID: true}
+	for _, m := range req.Members {
+		if m.UserID <= 0 || seen[m.UserID] {
+			continue
+		}
+		if _, err := h.ctrl.Store().GetActiveUserByID(m.UserID); err != nil {
+			continue
+		}
+		seen[m.UserID] = true
+		role := strings.ToUpper(strings.TrimSpace(m.Role))
+		if role != "O" && role != "A" && role != "M" {
+			role = "M"
+		}
+		memberList = append(memberList, store.RoomMember{RoomKey: key, UserID: m.UserID, Role: role, IsActive: true})
+	}
+	if err := h.ctrl.Store().SaveRoomConfig(room, memberList); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.NotifyRoomConfigChanged(key)
+	}
+	created, err := h.ctrl.Store().GetRoom(key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	members, err := h.ctrl.Store().ListRoomMembers(key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"room":    toRoomDTO(*created, len(members)),
+		"members": h.toRoomMemberDTOs(members),
+	})
+}
+
+func (h *handler) handleGetRoom(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	key := strings.ToLower(strings.TrimSpace(r.PathValue("key")))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "room key is required")
+		return
+	}
+	room, err := h.ctrl.Store().GetRoom(key)
+	if err != nil {
+		if errors.Is(err, store.ErrRoomNotFound) {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	members, err := h.ctrl.Store().ListRoomMembers(room.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"room":    toRoomDTO(*room, len(members)),
+		"members": h.toRoomMemberDTOs(members),
+	})
+}
+
+func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	key := strings.ToLower(strings.TrimSpace(r.PathValue("key")))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "room key is required")
+		return
+	}
+	existing, err := h.ctrl.Store().GetRoom(key)
+	if err != nil {
+		if errors.Is(err, store.ErrRoomNotFound) {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !existing.IsActive {
+		writeError(w, http.StatusBadRequest, "cannot modify an archived room")
+		return
+	}
+
+	var req struct {
+		Name       string `json:"name"`
+		PinMessage string `json:"pinMessage"`
+		AdminOnly  *bool  `json:"adminOnly"`
+		AllowLeave *bool  `json:"allowLeave"`
+		Members    []struct {
+			UserID int64  `json:"userId"`
+			Role   string `json:"role"`
+		} `json:"members"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	next := *existing
+	if name := strings.TrimSpace(req.Name); name != "" {
+		next.Name = name
+	}
+	next.PinMessage = req.PinMessage
+	if req.AdminOnly != nil {
+		next.AdminOnly = *req.AdminOnly
+	}
+	if req.AllowLeave != nil {
+		next.AllowLeave = *req.AllowLeave
+	}
+	next.UpdatedAt = time.Now().UTC().Format("2006-01-02 15:04:05")
+
+	var finalMembers []store.RoomMember
+	if req.Members != nil {
+		seen := make(map[int64]bool, len(req.Members))
+		for _, m := range req.Members {
+			if m.UserID <= 0 || seen[m.UserID] {
+				continue
+			}
+			if _, err := h.ctrl.Store().GetUserByID(m.UserID); err != nil {
+				writeError(w, http.StatusBadRequest, "unknown member user id")
+				return
+			}
+			seen[m.UserID] = true
+			role := strings.ToUpper(strings.TrimSpace(m.Role))
+			if role != "O" && role != "A" && role != "M" {
+				role = "M"
+			}
+			finalMembers = append(finalMembers, store.RoomMember{
+				RoomKey:  existing.Key,
+				UserID:   m.UserID,
+				Role:     role,
+				IsActive: true,
+			})
+		}
+	} else {
+		curMembers, err := h.ctrl.Store().ListRoomMembers(existing.Key)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		finalMembers = curMembers
+	}
+
+	if err := h.ctrl.Store().SaveRoomConfig(next, finalMembers); err != nil {
+		if errors.Is(err, store.ErrRoomNotFound) {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.NotifyRoomConfigChanged(existing.Key)
+	}
+	updated, err := h.ctrl.Store().GetRoom(existing.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	members, err := h.ctrl.Store().ListRoomMembers(existing.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"room":    toRoomDTO(*updated, len(members)),
+		"members": h.toRoomMemberDTOs(members),
+	})
+}
+
+func (h *handler) handleDeleteRoom(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	key := strings.ToLower(strings.TrimSpace(r.PathValue("key")))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "room key is required")
+		return
+	}
+	room, err := h.ctrl.Store().GetRoom(key)
+	if err != nil {
+		if errors.Is(err, store.ErrRoomNotFound) {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if err := h.ctrl.Store().DeleteRoom(room.Key); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.NotifyRoomDeleted(room.Key)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Sessions handlers ---
+
+func (h *handler) handleListSessions(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	sessions := []server.SessionInfo{}
+	if srv := h.ctrl.Server(); srv != nil {
+		sessions = srv.ListSessions()
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+func (h *handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	sid := strings.TrimSpace(r.PathValue("sid"))
+	if sid == "" {
+		writeError(w, http.StatusBadRequest, "session id is required")
+		return
+	}
+	srv := h.ctrl.Server()
+	if srv == nil || !srv.DisconnectSession(sid) {
+		writeError(w, http.StatusNotFound, "session not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// --- Storage handlers ---
+
+func (h *handler) handleStorage(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	cfg := h.ctrl.Config()
+	stats, err := h.ctrl.Store().Stats()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	files, err := h.ctrl.Store().ListOfflineFiles()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	users, _ := h.ctrl.Store().ListUsers()
+	userNames := make(map[int64]string, len(users))
+	for _, u := range users {
+		name := u.DisplayName
+		if name == "" {
+			name = u.Username
+		}
+		userNames[u.ID] = name
+	}
+	fileDTOs := make([]offlineFileDTO, 0, len(files))
+	for _, f := range files {
+		fileDTOs = append(fileDTOs, offlineFileDTO{
+			OfferID:    f.OfferID,
+			TargetUID:  f.TargetUID,
+			TargetName: userNames[f.TargetUID],
+			Size:       f.Size,
+			CreatedAt:  f.CreatedAt,
+			ExpiresAt:  f.ExpiresAt,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"disk":             measureDiskUsage(cfg),
+		"offlineMessages":  stats.OfflineMessages,
+		"offlineFiles":     fileDTOs,
+		"offlineFileBytes": stats.OfflineFileBytes,
+		"dataDir":          cfg.ResolveDataDir(),
+	})
+}
+
+func (h *handler) handlePurgeOfflineFiles(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	var req struct {
+		All bool `json:"all"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	deleted, err := h.ctrl.Store().PurgeOfflineFiles(req.All)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var freedBytes int64
+	for _, f := range deleted {
+		freedBytes += f.Size
+		if f.Path != "" {
+			_ = os.Remove(f.Path)
+		}
+	}
+	h.ctrl.Logf("info", "purged %d offline file(s) (%d bytes, all=%v)", len(deleted), freedBytes, req.All)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"removed":    len(deleted),
+		"freedBytes": freedBytes,
+	})
+}
+
+func (h *handler) handleClearOfflineMessages(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	var req struct {
+		UserID int64 `json:"userId"`
+	}
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	removed, err := h.ctrl.Store().ClearOfflineMessages(req.UserID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.ctrl.Logf("info", "cleared %d queued offline message(s) (userId=%d)", removed, req.UserID)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"removed": removed,
+	})
+}
+
+// --- Config & TLS handlers ---
+
+func (h *handler) handleGetConfig(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	cfg := h.ctrl.Config()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":          cfg,
+		"configPath":      h.ctrl.ConfigPath(),
+		"dataDir":         cfg.ResolveDataDir(),
+		"restartRequired": h.ctrl.RestartRequired(),
+		"tls":             h.ctrl.TLSInfo(),
+	})
+}
+
+func (h *handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	var next config.Config
+	if err := decodeJSON(w, r, &next); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	cur := h.ctrl.Config()
+	if strings.TrimSpace(next.DataDir) == "" && cur.DataDir != "" {
+		next.DataDir = cur.DataDir
+	}
+	if strings.TrimSpace(next.ServerVersion) == "" {
+		next.ServerVersion = cur.ServerVersion
+	}
+	rr, err := h.ctrl.UpdateConfig(next)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"config":          h.ctrl.Config(),
+		"restartRequired": rr,
+		"tls":             h.ctrl.TLSInfo(),
+	})
+}
+
+func (h *handler) handleRegenerateTLS(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	info, err := h.ctrl.RegenerateTLS()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":  true,
+		"tls": info,
+	})
+}
+
+// --- Disk usage & helpers ---
+
+func measureDiskUsage(cfg config.Config) diskUsageDTO {
+	dbBase := cfg.DBPath()
+	var dbBytes int64
+	for _, p := range []string{dbBase, dbBase + "-wal", dbBase + "-shm"} {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			dbBytes += fi.Size()
+		}
+	}
+	dataDir := cfg.ResolveDataDir()
+	filesBytes := dirSize(filepath.Join(dataDir, "files"))
+	photosBytes := dirSize(filepath.Join(dataDir, "photos"))
+	return diskUsageDTO{
+		DBBytes:     dbBytes,
+		FilesBytes:  filesBytes,
+		PhotosBytes: photosBytes,
+		TotalBytes:  dbBytes + filesBytes + photosBytes,
+	}
+}
+
+func dirSize(root string) int64 {
+	var total int64
+	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if fi, err := d.Info(); err == nil {
+			total += fi.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		return errors.New("invalid JSON request body")
+	}
+	return nil
+}
+
+func decodeOptionalJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	if r.Body == nil {
+		return nil
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(dst); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		return errors.New("invalid JSON request body")
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": msg})
+}
+
+func clientIP(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr)); err == nil && host != "" {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
+// loginRateLimiter tracks per-IP failed login timestamps within a sliding window.
+type loginRateLimiter struct {
+	mu       sync.Mutex
+	maxFails int
+	window   time.Duration
+	failures map[string][]time.Time
+}
+
+func newLoginRateLimiter(maxFails int, window time.Duration) *loginRateLimiter {
+	return &loginRateLimiter{
+		maxFails: maxFails,
+		window:   window,
+		failures: make(map[string][]time.Time),
+	}
+}
+
+func (l *loginRateLimiter) pruneLocked(ip string, now time.Time) []time.Time {
+	cutoff := now.Add(-l.window)
+	list := l.failures[ip]
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(l.failures, ip)
+		return nil
+	}
+	l.failures[ip] = kept
+	return kept
+}
+
+func (l *loginRateLimiter) allow(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.pruneLocked(ip, time.Now())) < l.maxFails
+}
+
+func (l *loginRateLimiter) recordFailure(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	kept := l.pruneLocked(ip, now)
+	l.failures[ip] = append(kept, now)
+}
+
+func (l *loginRateLimiter) reset(ip string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	delete(l.failures, ip)
+}

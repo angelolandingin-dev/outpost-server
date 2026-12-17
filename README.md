@@ -1,75 +1,59 @@
 # Outpost Server
 
-Independent, clean-room Go reimplementation of the **Output Messenger server** protocol.
+Independent, clean-room Go reimplementation of the **Output Messenger server** protocol, with an embedded authenticated Web Admin console and a native Windows desktop manager (**Outpost Server Manager**).
 
-Output Messenger (official client, Output Messenger Server 3.0.16) speaks an XMPP-style XML stream over TCP with STARTTLS and an Output-Messenger-specific payload layer (`cmd=` / `mt=` attributes, `cmd='46'` presence snapshots, `cmd='44'` room lists, `cmd='74'/'89'` read-state sync, SI/bytestream file transfers, etc.).
-
-Outpost Server replaces the official server so clients can run against it with no artificial restrictions on stanza shape, with our own storage and our own rules. The companion desktop client is [Outpost Phoenix](https://github.com/angelolandingin-dev/outpost-phoenix); stock Outpost and the official client are the compatibility targets.
+Outpost Server replaces the official server so clients can run against it with no artificial restrictions on stanza shape, with our own storage and rules. The companion desktop client is [Outpost Phoenix](https://github.com/angelolandingin-dev/outpost-phoenix).
 
 ## Isolation (runs next to everything else)
 
-The server keeps its own paths and uses the non-overlapping `151xx` port range (+1000 offset from official Output Messenger Server's `14118-14135`), so it never touches or collides with Output Messenger Server, Output Messenger, Outpost, or Phoenix:
+The server keeps its own paths and uses the non-overlapping `151xx` port range (+1000 offset from official Output Messenger Server's `14118-14135`), so it coexists cleanly with Output Messenger Server, Output Messenger, Outpost stable, and Outpost Phoenix:
 
 | Thing | Path / default |
 | --- | --- |
+| Install folder (Windows installer) | `%LOCALAPPDATA%\OutpostServer\` (`OutpostServerManager.exe` + `outpost-server.exe`) |
 | Config | `%APPDATA%\outpost-server\config.json` |
-| Data (SQLite DB, TLS cert/key, files) | `%LOCALAPPDATA%\outpost-server\data\` |
-| Default listener | `127.0.0.1:15121` (plain + STARTTLS; auto-generates persistent self-signed ECDSA cert in `data/tls.crt` + `0600` `data/tls.key`) |
+| WebView2 profile | `%APPDATA%\outpost-server\WebView2\` |
+| Data (SQLite DB, TLS cert/key, files, photos) | `%LOCALAPPDATA%\outpost-server\data\` |
+| XMPP listener | `127.0.0.1:15121` (plain + STARTTLS; auto-generates persistent ECDSA cert in `data/tls.crt` + `0600` `data/tls.key`) |
+| Web Admin console | `http://127.0.0.1:15123` (embedded HTTP UI + JSON API, authenticated by admin account) |
+| File relay listeners | `127.0.0.1:15122` (TLS) and `127.0.0.1:15135` (plain SOCKS5) |
 
 On loopback (`127.0.0.1` / `::1`), plaintext and STARTTLS are both accepted unless `-require-tls` is set. On non-loopback binds (for example `-listen :15121`), STARTTLS is required before SASL PLAIN unless `-allow-insecure-remote` is passed explicitly.
 
 ## Quick start
 
+### Desktop Manager (Windows)
+
+Install `Outpost-Server-Setup-vX.Y.Z.exe` from Releases (or run the portable `Outpost-Server-Manager-windows-amd64.exe`). On first launch, create your initial administrator account right inside the app, add users/rooms, and connect **Outpost Phoenix** to `127.0.0.1:15121`. Closing the window keeps the server running in the Windows system tray.
+
+### Headless CLI + Web Admin
+
 ```powershell
-# 1. Create a user (SQLite DB is created on first run; omit -password to prompt, or pass -password-stdin)
-go run ./cmd/outpost-server adduser -login alice -password secret -name "Alice" -group "Dev" -role A
-
-# 2. Start the server
+# Start the server (also serves the Web Admin UI at http://127.0.0.1:15123)
 go run ./cmd/outpost-server serve
-# outpost-server 0.3.0 listening on 127.0.0.1:15121 (domain=a, tls=true, data=...)
 
-# Or with overrides (global flags work before or after the subcommand)
-go run ./cmd/outpost-server serve -listen 127.0.0.1:15121 -data C:\outpost-data
+# Or create users directly from CLI (omit -password to prompt, or pass -password-stdin)
+go run ./cmd/outpost-server adduser -login alice -password secret -name "Alice" -group "Dev" -role A
 ```
 
-Point Outpost Phoenix (or stock Outpost / the official client) at `127.0.0.1:15121` and sign in with the login/password created above. JIDs are `<numeric-id>@<domain>` (default domain `a`, e.g. `1@a`).
+Serve flags: `-listen`, `-admin-listen`, `-no-admin`, `-relay-listen`, `-relay-tls-listen`, `-public-host`, `-no-relay`, `-data`, `-config`, `-tls-cert`, `-tls-key`, `-no-tls`, `-require-tls`, `-allow-insecure-remote`, `-max-file-bytes`, `-max-photo-bytes`.
 
-Serve flags: `-listen`, `-data`, `-config`, `-tls-cert`, `-tls-key`, `-no-tls`, `-require-tls`, `-allow-insecure-remote`.
+Other CLI commands: `listusers`, `passwd -login <id-or-name> [-password <new> | -password-stdin]`, `version`.
 
-Other commands: `listusers`, `passwd -login <id-or-name> [-password <new> | -password-stdin]`, `version`.
+## Implemented features
 
-## Status
-
-Implemented and covered by unit and `-race` tests across `internal/xmlstream`, `internal/store`, `internal/config`, and `internal/server`:
-
-- Stream open/restart, STARTTLS upgrade (auto-generated or supplied cert), pre/post-auth stream features (`PLAIN` SASL mechanism, `starttls`, `register`, `bind`, `session`)
-- SASL PLAIN authentication (PBKDF2-HMAC-SHA256 600,000 iterations, constant-time dummy verification on unknown users, per-connection attempt limit), `success` with 65-field `Detail` login-settings string
-- Resource bind (`sid`, unique resource conflict / `remotelogout="1"` eviction), session, ping, disco#info, version, roster get (`fullrefresh="1"`, dates, `<uid>@a/om` JIDs, `<group>` child), vCard get/set (exclusion `<filter>`, `<PHOTO>`, peer broadcast)
-- `cmd='46'` presence snapshot after roster, initial/away/invisible presence broadcast, multi-session presence echo, unavailable on final session disconnect
-- 1:1 chat relay with `from` bound to authenticated JID, `<serverdelivered/>` receipts, multi-session echo preserving original `to`, event receipt echoing, durable offline queue (`ListOffline` -> deliver with `dt` + `<delay>` -> `DeleteOfflineIDs`)
-
-Next milestones (tracked in `docs/reverse-engineering/`):
-
-- Rooms / MUC (join presence, occupant fan-out, room config muc#owner, room photos cmd114/115/44, history)
-- Chat log sync (mt=15, cmd61/74/89, starred messages, pins cmd142/151, reactions vm/voted)
-- SI + bytestream file routing (file relay / streamhost on `15135`/`15122`)
-- Client settings cmd143, profile photo zip (cmd102/up/down), IP-range mode
-
-## Reverse engineering
-
-Everything is reconstructed from the shipped official binaries (`OutputMessengerServerSetup_64bit.exe`, v3.0.16, decompiled with ilspycmd) and the client-side protocol knowledge in `C:\GithubRepos\REA-output`. The server decompile (OM.OMLinkServerPro, OM.OMLSDB, ServerManagerOM, etc.) is documented in:
-
-- `docs/reverse-engineering/01-server-architecture.md` — assemblies, roles, ports, connection tiers
-- `docs/reverse-engineering/02-protocol-handlers.md` — stanza handlers and command dispatch
-- `docs/reverse-engineering/03-config-and-storage.md` — config, DB schema, file layout
-- `docs/reverse-engineering/04-flows.md` — client-visible flows (login, presence, DM, rooms, files, sync)
+- **Admin GUI & Desktop Manager (`v0.4.0`)**: Embedded Web Admin (`127.0.0.1:15123`) and native Wails v2 Windows desktop app (`Outpost Server Manager` with system tray, Start/Stop/Restart control, autostart toggle, dark/light themes) covering first-run admin setup, user/department CRUD + password reset + session kick, room + member role management, live sessions, storage/offline queue management, TLS certificate inspection/regeneration, and server configuration.
+- **Core XMPP & Security**: Stream open/restart, auto/custom STARTTLS, SASL PLAIN (600k PBKDF2-HMAC-SHA256, dummy verify, attempt limits), 65-field `Detail`, unique resource bind (`<conflict/>` / `remotelogout`), roster, vCard (`<filter>` exclusion + `<PHOTO>` broadcast), presence (`cmd='46'`, `invisible`, multi-session echo), 1:1 DM relay + `<serverdelivered/>` + durable offline queue.
+- **Rooms / MUC, History & File Relay (`v0.3.0`)**: Persistent SQLite rooms & member roles (`O`/`A`/`M`), `muc#owner`/`muc#admin`, `cmd='44'`/`86`/`112`/`126`/`142`, persistent message history (`mt='15'` + `cmd='61'`), edits/deletes/reactions/votes/receipts/stars, `cmd='151'` DM pins, `cmd='74'`/`89` read/ack sync, `cmd='143'` client settings, SI/bytestream file relay (`15122` TLS / `15135` plain) with offline file storage & quotas, and user/room photo sync (`cmd='102'`/`114`/`115`).
 
 ## Build & release
 
 ```powershell
+node --check internal/admin/ui/app.js
 go vet ./...
 go test -race ./...
 go build -trimpath -o outpost-server.exe ./cmd/outpost-server
+go build -tags desktop,production -trimpath -ldflags "-s -w -H windowsgui" -o Outpost-Server-Manager.exe ./cmd/outpost-server-gui
 ```
 
-CI (`.github/workflows/ci.yml`) runs vet + `-race` tests on Linux and Windows. Pushing a `v*` tag builds cross-platform binaries (`.github/workflows/release.yml`) and publishes a GitHub release with generated notes.
+CI (`.github/workflows/ci.yml`) runs JS syntax checks, `go vet`, `go test -race ./...`, CLI build, and Windows Desktop Manager build on Linux and Windows. Pushing a `v*` tag (`.github/workflows/release.yml`) builds cross-platform CLI binaries, `Outpost-Server-Manager-windows-amd64.exe`, the NSIS installer `Outpost-Server-Setup-v<ver>.exe`, and `SHA256SUMS.txt`.

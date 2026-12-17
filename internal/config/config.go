@@ -19,6 +19,7 @@ import (
 
 const (
 	DefaultListen        = "127.0.0.1:15121"
+	DefaultAdminListen   = "127.0.0.1:15123"
 	DefaultDomain        = "a"
 	DefaultServerVersion = "3.0.16.0"
 	DefaultCompanyName   = "Outpost Server"
@@ -64,6 +65,14 @@ type Config struct {
 	MaxPhotoBytes int64 `json:"maxPhotoBytes,omitempty"`
 	// NoRelay disables the file relay listeners entirely.
 	NoRelay bool `json:"noRelay,omitempty"`
+	// AdminListen is the HTTP listen address for the embedded admin web UI.
+	AdminListen string `json:"adminListen,omitempty"`
+	// NoAdmin disables the embedded web admin HTTP server.
+	NoAdmin bool `json:"noAdmin,omitempty"`
+	// AutoStartServer controls whether the desktop manager starts XMPP on launch (nil => true).
+	AutoStartServer *bool `json:"autoStartServer,omitempty"`
+	// MinimizeToTray controls whether closing the desktop manager minimizes to tray (nil => true).
+	MinimizeToTray *bool `json:"minimizeToTray,omitempty"`
 }
 
 func Default() Config {
@@ -77,6 +86,7 @@ func Default() Config {
 		RelayTLSListen: DefaultRelayTLSListen,
 		MaxFileBytes:   DefaultMaxFileBytes,
 		MaxPhotoBytes:  DefaultMaxPhotoBytes,
+		AdminListen:    DefaultAdminListen,
 	}
 }
 
@@ -140,6 +150,9 @@ func Load(path string) (Config, error) {
 	}
 	if cfg.MaxPhotoBytes <= 0 {
 		cfg.MaxPhotoBytes = DefaultMaxPhotoBytes
+	}
+	if strings.TrimSpace(cfg.AdminListen) == "" {
+		cfg.AdminListen = DefaultAdminListen
 	}
 	return cfg, nil
 }
@@ -210,6 +223,24 @@ func portOf(addr string, fallback int) int {
 		return fallback
 	}
 	return n
+}
+
+// ShouldAutoStartServer reports whether the desktop manager should start the
+// XMPP server automatically on launch (defaults to true when unset).
+func (c Config) ShouldAutoStartServer() bool {
+	if c.AutoStartServer == nil {
+		return true
+	}
+	return *c.AutoStartServer
+}
+
+// ShouldMinimizeToTray reports whether closing the desktop manager window
+// should keep running in the system tray (defaults to true when unset).
+func (c Config) ShouldMinimizeToTray() bool {
+	if c.MinimizeToTray == nil {
+		return true
+	}
+	return *c.MinimizeToTray
 }
 
 // IsLoopbackAddr reports whether a host:port listen address targets loopback only.
