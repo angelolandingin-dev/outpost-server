@@ -180,6 +180,7 @@
                 <code id="ovConnectAddr" class="mono connect-addr">127.0.0.1:15121</code>
                 <button id="ovCopyAddrBtn" type="button" class="btn btn-ghost btn-xs">Copy</button>
               </div>
+              <div id="ovConnectAltList" class="connect-alts hidden"></div>
             </div>
             <div class="connect-meta">
               <div class="meta-pair">
@@ -411,7 +412,7 @@
               <div class="field-row">
                 <label class="field">
                   <span>XMPP listen address</span>
-                  <input id="cfgListen" type="text" class="mono" placeholder="127.0.0.1:15121" />
+                  <input id="cfgListen" type="text" class="mono" placeholder="0.0.0.0:15121" />
                 </label>
                 <label class="field">
                   <span>Web admin listen address</span>
@@ -421,11 +422,11 @@
               <div class="field-row">
                 <label class="field">
                   <span>File relay (TLS)</span>
-                  <input id="cfgRelayTLS" type="text" class="mono" placeholder="127.0.0.1:15122" />
+                  <input id="cfgRelayTLS" type="text" class="mono" placeholder="0.0.0.0:15122" />
                 </label>
                 <label class="field">
                   <span>File relay (plain)</span>
-                  <input id="cfgRelayPlain" type="text" class="mono" placeholder="127.0.0.1:15135" />
+                  <input id="cfgRelayPlain" type="text" class="mono" placeholder="0.0.0.0:15135" />
                 </label>
               </div>
               <label class="field">

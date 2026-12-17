@@ -18,15 +18,15 @@ import (
 )
 
 const (
-	DefaultListen        = "127.0.0.1:15121"
+	DefaultListen        = "0.0.0.0:15121"
 	DefaultAdminListen   = "127.0.0.1:15123"
 	DefaultDomain        = "a"
 	DefaultServerVersion = "3.0.16.0"
 	DefaultCompanyName   = "Outpost Server"
 	// File relay ports (+1000 non-overlapping offset from Output Messenger
 	// Server's 14122 TLS / 14127 plain relay ranges).
-	DefaultRelayListen    = "127.0.0.1:15135"
-	DefaultRelayTLSListen = "127.0.0.1:15122"
+	DefaultRelayListen    = "0.0.0.0:15135"
+	DefaultRelayTLSListen = "0.0.0.0:15122"
 	DefaultMaxFileBytes   = 100 << 20 // 100 MiB
 	DefaultMaxPhotoBytes  = 5 << 20   // 5 MiB
 )
@@ -193,6 +193,14 @@ func (c Config) UserJID(id int64) string {
 // RelayHost returns the host advertised in streamhost entries (publicHost if
 // configured, else the RelayListen host, else 127.0.0.1).
 func (c Config) RelayHost() string {
+	return c.RelayHostForLocalAddr(nil)
+}
+
+// RelayHostForLocalAddr returns the streamhost address for a specific client
+// connection. When PublicHost is unset and RelayListen is bound to a wildcard
+// address (0.0.0.0 / ::), it uses the local IP the client connected to so
+// localhost, LAN, and Tailscale clients each receive their reachable address.
+func (c Config) RelayHostForLocalAddr(localAddr net.Addr) string {
 	if h := strings.TrimSpace(c.PublicHost); h != "" {
 		return h
 	}
@@ -202,7 +210,88 @@ func (c Config) RelayHost() string {
 			return host
 		}
 	}
+	if localAddr != nil {
+		if ta, ok := localAddr.(*net.TCPAddr); ok && ta.IP != nil && !ta.IP.IsUnspecified() {
+			if ip4 := ta.IP.To4(); ip4 != nil {
+				return ip4.String()
+			}
+			return ta.IP.String()
+		}
+	}
 	return "127.0.0.1"
+}
+
+// NetworkAddress describes a reachable client connect address shown in the Admin UI.
+type NetworkAddress struct {
+	Label   string `json:"label"`
+	Address string `json:"address"`
+}
+
+// DetectConnectAddresses returns reachable host:port endpoints for the active
+// XMPP listener (Local, Tailscale, LAN, and optional PublicHost).
+func DetectConnectAddresses(listenAddr, publicHost string) []NetworkAddress {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || port == "" {
+		port = "15121"
+		host = strings.TrimSpace(listenAddr)
+	}
+	var out []NetworkAddress
+	seen := make(map[string]bool)
+	add := func(label, addr string) {
+		if addr == "" || seen[addr] {
+			return
+		}
+		seen[addr] = true
+		out = append(out, NetworkAddress{Label: label, Address: addr})
+	}
+	if pub := strings.TrimSpace(publicHost); pub != "" {
+		add("Public", net.JoinHostPort(pub, port))
+	}
+	if host != "" && host != "0.0.0.0" && host != "::" && host != "[::]" {
+		label := "Listen"
+		if IsLoopbackAddr(net.JoinHostPort(host, port)) {
+			label = "Local"
+		}
+		add(label, net.JoinHostPort(host, port))
+		return out
+	}
+
+	// Wildcard bind: collect Tailscale (100.64.0.0/10) and LAN private IPv4s, plus Local.
+	var tailscaleAddrs, lanAddrs []string
+	if ifaces, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range ifaces {
+			ipNet, ok := a.(*net.IPNet)
+			if !ok || ipNet.IP == nil {
+				continue
+			}
+			ip4 := ipNet.IP.To4()
+			if ip4 == nil || ip4.IsLoopback() || ip4.IsLinkLocalUnicast() || ip4.IsUnspecified() {
+				continue
+			}
+			if isTailscaleIP(ip4) {
+				tailscaleAddrs = append(tailscaleAddrs, net.JoinHostPort(ip4.String(), port))
+			} else if ip4.IsPrivate() {
+				lanAddrs = append(lanAddrs, net.JoinHostPort(ip4.String(), port))
+			}
+		}
+	}
+	for _, a := range tailscaleAddrs {
+		add("Tailscale", a)
+	}
+	for _, a := range lanAddrs {
+		add("LAN", a)
+	}
+	add("Local", net.JoinHostPort("127.0.0.1", port))
+	return out
+}
+
+func isTailscaleIP(ip net.IP) bool {
+	ip4 := ip.To4()
+	if ip4 == nil {
+		return false
+	}
+	// Tailscale CGNAT range: 100.64.0.0/10 (100.64.0.0 - 100.127.255.255).
+	return ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127
 }
 
 // RelayPort returns the plain relay port (15135 when unparsable).

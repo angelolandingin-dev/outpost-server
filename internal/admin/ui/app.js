@@ -418,6 +418,20 @@
     $("restartBanner").classList.toggle("hidden", !(s.restartRequired && s.running));
 
     $("ovConnectAddr").textContent = s.connectHost || s.xmppListen || "127.0.0.1:15121";
+    const altEl = $("ovConnectAltList");
+    const addrs = Array.isArray(s.connectAddresses) ? s.connectAddresses : [];
+    if (addrs.length > 1) {
+      altEl.innerHTML = addrs.map((item) => `
+        <button type="button" class="connect-alt-chip" data-copy-addr="${esc(item.address)}" title="Copy ${esc(item.label)} address">
+          <span class="connect-alt-label">${esc(item.label)}</span>
+          <span class="mono">${esc(item.address)}</span>
+        </button>
+      `).join("");
+      altEl.classList.remove("hidden");
+    } else {
+      altEl.innerHTML = "";
+      altEl.classList.add("hidden");
+    }
     const tls = s.tls || {};
     $("ovTlsStatus").textContent = !tls.enabled
       ? "Disabled"
@@ -627,10 +641,10 @@
 
     $("cfgCompanyName").value = c.companyName || "";
     $("cfgDomain").value = c.domain || "a";
-    $("cfgListen").value = c.listen || "127.0.0.1:15121";
+    $("cfgListen").value = c.listen || "0.0.0.0:15121";
     $("cfgAdminListen").value = c.adminListen || "127.0.0.1:15123";
-    $("cfgRelayTLS").value = c.relayTlsListen || "127.0.0.1:15122";
-    $("cfgRelayPlain").value = c.relayListen || "127.0.0.1:15135";
+    $("cfgRelayTLS").value = c.relayTlsListen || "0.0.0.0:15122";
+    $("cfgRelayPlain").value = c.relayListen || "0.0.0.0:15135";
     $("cfgPublicHost").value = c.publicHost || "";
 
     $("cfgNoTLS").checked = Boolean(c.noTls);
@@ -1424,6 +1438,10 @@
     // Overview buttons
     $("ovCopyAddrBtn").addEventListener("click", () => {
       copyText($("ovConnectAddr").textContent.trim(), "Server address copied");
+    });
+    $("ovConnectAltList").addEventListener("click", (e) => {
+      const chip = e.target.closest("[data-copy-addr]");
+      if (chip) copyText(chip.dataset.copyAddr, "Server address copied");
     });
     $("ovNewUserBtn").addEventListener("click", openCreateUserDrawer);
     $("ovNewRoomBtn").addEventListener("click", openCreateRoomDrawer);

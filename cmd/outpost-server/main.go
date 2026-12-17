@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"text/tabwriter"
@@ -122,8 +123,8 @@ func cmdServe(args []string) error {
 	requireTLS := fs.Bool("require-tls", false, "require STARTTLS before SASL PLAIN even on loopback")
 	allowInsecureRemote := fs.Bool("allow-insecure-remote", false, "allow plaintext SASL PLAIN on non-loopback binds")
 	relayListen := fs.String("relay-listen", "", "plain file relay listen address (default 127.0.0.1:15135)")
-	relayTLSListen := fs.String("relay-tls-listen", "", "TLS file relay listen address (default 127.0.0.1:15122)")
-	publicHost := fs.String("public-host", "", "host advertised in streamhost/disco results (default derived from relay-listen)")
+	relayTLSListen := fs.String("relay-tls-listen", "", "TLS file relay listen address (default 0.0.0.0:15122)")
+	publicHost := fs.String("public-host", "", "host advertised in streamhost/disco results (default derived from connection IP)")
 	maxFileBytes := fs.Int64("max-file-bytes", 0, "max file transfer size in bytes (default 104857600)")
 	maxPhotoBytes := fs.Int64("max-photo-bytes", 0, "max profile/room photo size in bytes (default 5242880)")
 	noRelay := fs.Bool("no-relay", false, "disable the file relay listeners")
@@ -132,7 +133,11 @@ func cmdServe(args []string) error {
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	cfg, err := config.Load(*cfgPath)
+	resolvedCfgPath := strings.TrimSpace(*cfgPath)
+	if resolvedCfgPath == "" && strings.TrimSpace(*dataDir) != "" {
+		resolvedCfgPath = filepath.Join(strings.TrimSpace(*dataDir), "config.json")
+	}
+	cfg, err := config.Load(resolvedCfgPath)
 	if err != nil {
 		return err
 	}
@@ -195,7 +200,7 @@ func cmdServe(args []string) error {
 	}
 	defer st.Close()
 
-	ctrl := server.NewController(*cfgPath, cfg, st, os.Stdout)
+	ctrl := server.NewController(resolvedCfgPath, cfg, st, os.Stdout)
 	if err := ctrl.Start(); err != nil {
 		return err
 	}
