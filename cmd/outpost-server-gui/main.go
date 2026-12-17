@@ -22,16 +22,25 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
 	"github.com/angelolandingin-dev/outpost-server/internal/server"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
+	"github.com/angelolandingin-dev/outpost-server/internal/updater"
 )
 
-var AppVersion = "0.4.0"
+var AppVersion = "0.4.1"
 
 func main() {
-	if !AcquireSingleInstance("Outpost Server Manager") {
+	waitForUpdate := false
+	for _, arg := range os.Args[1:] {
+		if arg == "--updated" {
+			waitForUpdate = true
+			break
+		}
+	}
+	if !AcquireSingleInstance("Outpost Server Manager", waitForUpdate) {
 		return
 	}
 	defer ReleaseSingleInstance()
 
+	updater.CleanupOldBinary()
 	InitAppUserModelID()
 
 	cfgPath := config.ConfigPath()
@@ -52,13 +61,44 @@ func main() {
 	_, _ = rand.Read(tokenBytes)
 	desktopToken := hex.EncodeToString(tokenBytes)
 
+	httpCtx, httpCancel := context.WithCancel(context.Background())
+	defer httpCancel()
+	var adminSrv *http.Server
+	var app *DesktopApp
+
+	updClient := updater.NewClient()
 	adminHandler := admin.NewHandler(admin.Options{
 		Version:      AppVersion,
 		Controller:   ctrl,
 		DesktopToken: desktopToken,
+		Updater:      updClient,
+		ApplyUpdate: func(ctx context.Context, downloadURL string, onProgress func(updater.Progress)) error {
+			return updClient.DownloadAndApply(ctx, downloadURL, onProgress, func() {
+				// Give the UI poll a moment to see stage="restarting", then release
+				// listeners, tray icon, and single-instance mutex so the updated
+				// process binds cleanly.
+				time.Sleep(350 * time.Millisecond)
+				if app != nil && app.tray != nil {
+					app.tray.Stop()
+				}
+				if adminSrv != nil {
+					shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+					_ = adminSrv.Shutdown(shutCtx)
+					cancel()
+				}
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = ctrl.Stop(shutCtx)
+				cancel()
+				ReleaseSingleInstance()
+			}, func() {
+				if app != nil {
+					app.quitApp()
+				}
+			})
+		},
 	})
 
-	app := NewDesktopApp(ctrl, adminHandler, desktopToken)
+	app = NewDesktopApp(ctrl, adminHandler, desktopToken)
 
 	if cfg.ShouldAutoStartServer() {
 		if err := ctrl.Start(); err != nil {
@@ -66,9 +106,6 @@ func main() {
 		}
 	}
 
-	httpCtx, httpCancel := context.WithCancel(context.Background())
-	defer httpCancel()
-	var adminSrv *http.Server
 	if !cfg.NoAdmin && strings.TrimSpace(cfg.AdminListen) != "" {
 		ln, srv, err := admin.StartHTTPServer(httpCtx, cfg.AdminListen, adminHandler)
 		if err != nil {

@@ -73,6 +73,8 @@ type Config struct {
 	AutoStartServer *bool `json:"autoStartServer,omitempty"`
 	// MinimizeToTray controls whether closing the desktop manager minimizes to tray (nil => true).
 	MinimizeToTray *bool `json:"minimizeToTray,omitempty"`
+	// IncludePrereleases opts into pre-release GitHub builds when checking for updates.
+	IncludePrereleases bool `json:"includePrereleases,omitempty"`
 }
 
 func Default() Config {

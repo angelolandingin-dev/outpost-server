@@ -13,6 +13,9 @@
     storage: null,
     configData: null,
     winStartup: false,
+    updateInfo: null,
+    updateProgress: null,
+    updatePollTimer: null,
     logs: [],
     pollTimer: null,
     confirmTimers: new Map(),
@@ -256,6 +259,7 @@
 
     await refreshAll();
     startPolling();
+    checkForUpdates(false, true);
   }
 
   function startPolling() {
@@ -643,6 +647,8 @@
     $("cfgAutoStartServer").checked = c.autoStartServer !== false;
     $("cfgMinimizeToTray").checked = c.minimizeToTray !== false;
     $("cfgWinStartup").checked = state.winStartup;
+    $("cfgIncludePrereleases").checked = Boolean(c.includePrereleases);
+    renderUpdates();
 
     const tls = d.tls || {};
     $("tlsSummary").textContent = !tls.enabled
@@ -679,7 +685,177 @@
       noRelay: $("cfgNoRelay").checked,
       autoStartServer: $("cfgAutoStartServer").checked,
       minimizeToTray: $("cfgMinimizeToTray").checked,
+      includePrereleases: $("cfgIncludePrereleases").checked,
     };
+  }
+
+  /* Release Updates */
+  async function checkForUpdates(force = false, silent = false) {
+    const btn = $("checkUpdatesBtn");
+    if (btn) btn.disabled = true;
+    if (!silent) {
+      $("updateStatusBadge").textContent = "Checking…";
+      $("updateStatusBadge").className = "badge";
+    }
+    try {
+      const pre = $("cfgIncludePrereleases")
+        ? $("cfgIncludePrereleases").checked
+        : Boolean(state.configData && state.configData.config && state.configData.config.includePrereleases);
+      const q = new URLSearchParams();
+      if (force) q.set("force", "1");
+      q.set("prerelease", pre ? "1" : "0");
+      const res = await api("GET", `/api/updates?${q.toString()}`);
+      state.updateInfo = res.info || null;
+      state.updateProgress = res.progress || null;
+      renderUpdates();
+      if (state.updateProgress && state.updateProgress.active) {
+        startUpdateProgressPoll();
+      }
+      if (!silent && state.updateInfo) {
+        if (state.updateInfo.error) {
+          toast(state.updateInfo.error, true);
+        } else if (state.updateInfo.hasUpdate) {
+          toast(`Outpost Server v${state.updateInfo.latestVersion} is available`);
+        } else {
+          toast("Outpost Server is up to date");
+        }
+      }
+    } catch (err) {
+      if (!silent) toast(err.message, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function renderUpdates() {
+    const info = state.updateInfo;
+    const prog = state.updateProgress;
+    const ver = (info && info.currentVersion) || (state.status && state.status.version) || "0.4.1";
+    $("updateVersionLabel").textContent = `v${ver}`;
+
+    const badge = $("updateStatusBadge");
+    const meta = $("updateMetaText");
+    const link = $("updateReleaseLink");
+    const applyBtn = $("applyUpdateBtn");
+    const notesBox = $("updateNotesBox");
+    const navDot = $("navUpdateDot");
+
+    if (!info) {
+      badge.textContent = "Not checked";
+      badge.className = "badge";
+      meta.textContent = "Checks GitHub Releases for new Outpost Server builds.";
+      link.classList.add("hidden");
+      applyBtn.classList.add("hidden");
+      notesBox.classList.add("hidden");
+      navDot.classList.add("hidden");
+    } else if (info.error) {
+      badge.textContent = "Check failed";
+      badge.className = "badge badge-danger";
+      meta.textContent = info.error;
+      link.classList.toggle("hidden", !info.releaseUrl);
+      if (info.releaseUrl) link.href = info.releaseUrl;
+      applyBtn.classList.add("hidden");
+      notesBox.classList.add("hidden");
+      navDot.classList.add("hidden");
+    } else if (info.hasUpdate) {
+      badge.textContent = `v${info.latestVersion} available`;
+      badge.className = "badge badge-ok";
+      const sizeStr = info.assetSize ? ` · ${formatBytes(info.assetSize)}` : "";
+      meta.textContent = info.canApply
+        ? `Ready to install v${info.latestVersion}${sizeStr}. The server stops briefly and restarts automatically.`
+        : `Release v${info.latestVersion} is available on GitHub.`;
+      link.classList.toggle("hidden", !info.releaseUrl);
+      if (info.releaseUrl) link.href = info.releaseUrl;
+      const busy = Boolean(prog && prog.active);
+      applyBtn.classList.toggle("hidden", !info.canApply);
+      applyBtn.disabled = busy;
+      if (info.releaseNotes && info.releaseNotes.trim()) {
+        notesBox.textContent = info.releaseNotes.trim();
+        notesBox.classList.remove("hidden");
+      } else {
+        notesBox.classList.add("hidden");
+      }
+      navDot.classList.remove("hidden");
+    } else {
+      badge.textContent = "Up to date";
+      badge.className = "badge badge-ok";
+      meta.textContent = info.checkedAt
+        ? `Latest release v${info.latestVersion || ver} · Checked ${formatTimeShort(info.checkedAt)}`
+        : "You are running the latest release.";
+      link.classList.toggle("hidden", !info.releaseUrl);
+      if (info.releaseUrl) link.href = info.releaseUrl;
+      applyBtn.classList.add("hidden");
+      notesBox.classList.add("hidden");
+      navDot.classList.add("hidden");
+    }
+
+    const wrap = $("updateProgressWrap");
+    const fill = $("updateProgressFill");
+    const lbl = $("updateProgressLabel");
+    if (prog && (prog.active || prog.stage === "error" || prog.stage === "restarting")) {
+      wrap.classList.remove("hidden");
+      const pct = Math.max(0, Math.min(100, Number(prog.percent) || 0));
+      fill.style.width = `${pct}%`;
+      if (prog.stage === "downloading") {
+        lbl.textContent = prog.totalBytes > 0
+          ? `Downloading ${formatBytes(prog.bytesDownloaded)} / ${formatBytes(prog.totalBytes)} (${pct}%)`
+          : `Downloading ${formatBytes(prog.bytesDownloaded)}…`;
+      } else if (prog.stage === "verifying") {
+        lbl.textContent = "Verifying SHA-256 checksum…";
+      } else if (prog.stage === "installing") {
+        lbl.textContent = "Swapping executable…";
+      } else if (prog.stage === "restarting") {
+        lbl.textContent = "Restarting Outpost Server Manager…";
+      } else if (prog.stage === "error") {
+        lbl.textContent = prog.error || "Update failed";
+      }
+    } else {
+      wrap.classList.add("hidden");
+    }
+  }
+
+  function stopUpdateProgressPoll() {
+    if (state.updatePollTimer) {
+      clearInterval(state.updatePollTimer);
+      state.updatePollTimer = null;
+    }
+  }
+
+  function startUpdateProgressPoll() {
+    stopUpdateProgressPoll();
+    state.updatePollTimer = setInterval(async () => {
+      try {
+        const prog = await api("GET", "/api/updates/progress");
+        state.updateProgress = prog;
+        renderUpdates();
+        if (!prog.active) {
+          stopUpdateProgressPoll();
+          if (prog.stage === "error" && prog.error) {
+            toast(prog.error, true);
+          }
+        }
+      } catch {
+        // Expected once the old process shuts down to hand off to the updated binary.
+        if (state.updateProgress && state.updateProgress.stage === "restarting") {
+          stopUpdateProgressPoll();
+        }
+      }
+    }, 250);
+  }
+
+  async function startApplyUpdate() {
+    const info = state.updateInfo;
+    if (!info || !info.downloadUrl || !info.canApply) return;
+    $("applyUpdateBtn").disabled = true;
+    try {
+      const res = await api("POST", "/api/updates/apply", { downloadUrl: info.downloadUrl });
+      state.updateProgress = res.progress || { active: true, stage: "downloading", percent: 0 };
+      renderUpdates();
+      startUpdateProgressPoll();
+    } catch (err) {
+      toast(err.message, true);
+      $("applyUpdateBtn").disabled = false;
+    }
   }
 
   /* Slide-over Drawer */
@@ -1375,6 +1551,9 @@
         desk.OpenDataDir().catch((err) => toast(String(err), true));
       }
     });
+
+    $("checkUpdatesBtn").addEventListener("click", () => checkForUpdates(true, false));
+    $("applyUpdateBtn").addEventListener("click", startApplyUpdate);
 
     // Drawer dismissal & keyboard shortcuts
     $("drawerCloseBtn").addEventListener("click", closeDrawer);

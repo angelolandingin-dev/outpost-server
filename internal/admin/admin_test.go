@@ -21,6 +21,7 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
 	"github.com/angelolandingin-dev/outpost-server/internal/server"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
+	"github.com/angelolandingin-dev/outpost-server/internal/updater"
 )
 
 type testEnv struct {
@@ -469,5 +470,96 @@ func TestUsersRoomsSessionsStorageConfigAndLifecycle(t *testing.T) {
 	fpAfter := decodeMap(t, regenResp)["tls"].(map[string]any)["fingerprint"].(string)
 	if fpAfter == "" || fpAfter == fpBefore {
 		t.Fatalf("TLS fingerprint did not change: before=%q after=%q", fpBefore, fpAfter)
+	}
+}
+
+func TestUpdatesCheckAndApplyEndpoints(t *testing.T) {
+	apiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tag_name": "v0.4.2",
+			"body":     "## New\n- Test release",
+			"html_url": "https://github.com/angelolandingin-dev/outpost-server/releases/tag/v0.4.2",
+			"assets": []map[string]any{
+				{
+					"name":                 updater.ManagerAssetName,
+					"size":                 12345,
+					"browser_download_url": "https://github.com/angelolandingin-dev/outpost-server/releases/download/v0.4.2/" + updater.ManagerAssetName,
+				},
+			},
+		})
+	}))
+	defer apiSrv.Close()
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.Listen = "127.0.0.1:0"
+	cfg.NoRelay = true
+
+	st, err := store.Open(cfg.DBPath())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	ctrl := server.NewController(cfgPath, cfg, st, nil)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = ctrl.Stop(ctx)
+		_ = st.Close()
+	})
+	if _, err := st.CreateUser(store.User{Username: "admin", DisplayName: "Admin", Role: "A", IsActive: true}, "pw"); err != nil {
+		t.Fatal(err)
+	}
+
+	upd := updater.NewClient()
+	upd.APIBaseURL = apiSrv.URL
+	upd.HTTPClient = apiSrv.Client()
+
+	applied := make(chan string, 1)
+	token := "upd-desktop-token"
+	h := admin.NewHandler(admin.Options{
+		Version:      "0.4.1",
+		Controller:   ctrl,
+		DesktopToken: token,
+		Updater:      upd,
+		ApplyUpdate: func(_ context.Context, dlURL string, onProgress func(updater.Progress)) error {
+			onProgress(updater.Progress{Active: true, Stage: "downloading", Percent: 50})
+			onProgress(updater.Progress{Active: false, Stage: "restarting", Percent: 100})
+			applied <- dlURL
+			return nil
+		},
+	})
+
+	req := httptest.NewRequest("GET", "/api/updates?force=1", nil)
+	req.Header.Set("X-Outpost-Desktop-Token", token)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/updates = %d (%s)", rec.Code, rec.Body.String())
+	}
+	got := decodeMap(t, rec)
+	info := got["info"].(map[string]any)
+	if info["hasUpdate"] != true || info["canApply"] != true || info["latestVersion"] != "0.4.2" {
+		t.Fatalf("unexpected update info: %+v", info)
+	}
+
+	body, _ := json.Marshal(map[string]string{"downloadUrl": info["downloadUrl"].(string)})
+	applyReq := httptest.NewRequest("POST", "/api/updates/apply", bytes.NewReader(body))
+	applyReq.Header.Set("X-Outpost-Desktop-Token", token)
+	applyReq.Header.Set("Content-Type", "application/json")
+	applyRec := httptest.NewRecorder()
+	h.ServeHTTP(applyRec, applyReq)
+	if applyRec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/updates/apply = %d (%s)", applyRec.Code, applyRec.Body.String())
+	}
+
+	select {
+	case dl := <-applied:
+		if !strings.HasSuffix(dl, updater.ManagerAssetName) {
+			t.Fatalf("unexpected download url: %q", dl)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ApplyUpdate callback")
 	}
 }
