@@ -1312,8 +1312,9 @@ func (c *Conn) handleRoomMessage(n *xmlstream.Node, self connSnapshot) {
 		return
 	}
 
-	// Phase 5B history hook: once for each authorized room stanza.
-	c.srv.recordRoomMessage(self, n, roomBare)
+	// Phase 5B history hook: once for each authorized room stanza. Displayed
+	// receipts return the newly-recorded message ID -> author map for fan-out.
+	roomReadOwners := c.srv.recordRoomMessage(self, n, roomBare)
 
 	nick := ""
 	if jn, ok := c.mucJoinedNick(roomBare); ok && jn != "" {
@@ -1341,7 +1342,9 @@ func (c *Conn) handleRoomMessage(n *xmlstream.Node, self connSnapshot) {
 
 	xEvent := findXEvent(n)
 	if xEvent != nil && xEvent.Child("displayed") != nil {
-		// Room read receipt: update the reader's last_seen_at and echo only to their own sessions.
+		// Room read receipt: update the reader's last_seen_at, echo to the
+		// reader's own other sessions, and push seen-by receipts to the message
+		// author's online sessions only (never broadcast to the whole room).
 		_ = c.srv.st.SetRoomMemberLastSeen(roomBare, self.user.ID, mucNowUTC())
 		for _, sc := range c.srv.mucOnlineConns(self.user.ID) {
 			if sc == c {
@@ -1354,6 +1357,35 @@ func (c *Conn) handleRoomMessage(n *xmlstream.Node, self connSnapshot) {
 			cp := base.Clone()
 			cp.Set("to", scSnap.fullJID)
 			_ = sc.writeNode(cp)
+		}
+		if len(roomReadOwners) > 0 {
+			byOwner := make(map[int64][]string)
+			for msgID, ownerUID := range roomReadOwners {
+				if ownerUID <= 0 || ownerUID == self.user.ID {
+					continue
+				}
+				byOwner[ownerUID] = append(byOwner[ownerUID], msgID)
+			}
+			for ownerUID, ids := range byOwner {
+				sort.Strings(ids)
+				for _, rc := range c.srv.connsOfReady(ownerUID) {
+					if rc == c {
+						continue
+					}
+					rcSnap := rc.snapshot()
+					if rcSnap.closed || rcSnap.fullJID == "" {
+						continue
+					}
+					cp := base.Clone()
+					cp.Set("to", rcSnap.fullJID)
+					if x := findXEvent(cp); x != nil {
+						if idNode := x.Child("id"); idNode != nil {
+							idNode.Text = strings.Join(ids, ",")
+						}
+					}
+					_ = rc.writeNode(cp)
+				}
+			}
 		}
 		return
 	}

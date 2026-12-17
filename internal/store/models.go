@@ -66,6 +66,16 @@ type DmPin struct {
 	UpdatedAt  string
 }
 
+// RoomReader is one room "seen by" record: reader saw owner's message.
+type RoomReader struct {
+	OwnerUID   int64
+	RoomKey    string
+	MsgID      string
+	ReaderUID  int64
+	ReaderName string
+	SeenAt     string
+}
+
 // ReadReceipt is one persisted read/ack/delivered/star receipt row.
 type ReadReceipt struct {
 	UserID    int64

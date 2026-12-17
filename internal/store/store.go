@@ -31,7 +31,7 @@ var (
 const (
 	pbkdf2Iterations  = 600000
 	MaxOfflinePerUser = 5000
-	schemaVersion     = 6
+	schemaVersion     = 7
 )
 
 var dummySalt = []byte("outpost-dummy-salt-v2")
@@ -428,6 +428,36 @@ func (s *Store) migrate() error {
 			return err
 		}
 		cur = 6
+	}
+
+	if cur < 7 {
+		v7 := []string{
+			`CREATE TABLE IF NOT EXISTS room_readers (
+				owner_uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				room_key TEXT NOT NULL,
+				msg_id TEXT NOT NULL,
+				reader_uid INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+				reader_name TEXT NOT NULL DEFAULT '',
+				seen_at TEXT NOT NULL,
+				PRIMARY KEY (room_key, msg_id, reader_uid)
+			)`,
+			`CREATE INDEX IF NOT EXISTS idx_room_readers_owner_seen ON room_readers(owner_uid, seen_at)`,
+			// Preserve the single-reader room receipts stored in read_receipts
+			// before the dedicated per-reader table existed.
+			`INSERT OR IGNORE INTO room_readers (owner_uid, room_key, msg_id, reader_uid, reader_name, seen_at)
+				SELECT user_id, room_key, msg_id, actor_uid, actor_name, updated_at FROM read_receipts
+				WHERE rmtype = 'R' AND room_key <> '' AND actor_uid > 0`,
+			`DELETE FROM read_receipts WHERE rmtype = 'R' AND room_key <> '' AND actor_uid > 0`,
+		}
+		for _, q := range v7 {
+			if _, err := s.db.Exec(q); err != nil {
+				return err
+			}
+		}
+		if _, err := s.db.Exec(`PRAGMA user_version = 7`); err != nil {
+			return err
+		}
+		cur = 7
 	}
 
 	return nil

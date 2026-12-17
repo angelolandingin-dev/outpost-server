@@ -616,7 +616,8 @@ func TestMucGroupchatFanoutEchoAdminOnlyReceiptsAndCommands(t *testing.T) {
 		t.Fatalf("unexpected ack relay: %s", ack.Serialize())
 	}
 
-	// Displayed receipt updates last_seen_at, echoes only to sender's other sessions, not others.
+	// Displayed receipt updates last_seen_at, echoes to the reader's own other
+	// sessions, and pushes the receipt to the message author's sessions.
 	b1.send(`<message id='disp1' to='room1@conference.a/Bob' type='groupchat' chatroom='1'><x xmlns='jabber:x:event'><displayed/><id>gm1</id></x></message>`)
 	dispEcho := mucReadMatch(t, b2, "displayed own echo", func(n *xmlstream.Node) bool {
 		return strings.EqualFold(n.Local, "message") && n.Get("id") == "disp1"
@@ -624,9 +625,21 @@ func TestMucGroupchatFanoutEchoAdminOnlyReceiptsAndCommands(t *testing.T) {
 	if dispEcho.Get("to") != "2@a/om2" || dispEcho.Get("from") != "room1@conference.a/Bob" || !mucNodeHasDescendant(dispEcho, "displayed") {
 		t.Fatalf("unexpected displayed echo: %s", dispEcho.Serialize())
 	}
-	a1Before = mucPingSync(t, a1, "a1_no_displayed")
-	if !mucNoMessageWithID(a1Before, "disp1") {
-		t.Fatalf("displayed receipt leaked to other occupant: %+v", a1Before)
+	dispAuthor := mucReadMatch(t, a1, "displayed author relay", func(n *xmlstream.Node) bool {
+		return strings.EqualFold(n.Local, "message") && n.Get("id") == "disp1"
+	})
+	if dispAuthor.Get("to") != "1@a/om" || dispAuthor.Get("from") != "room1@conference.a/Bob" || !mucNodeHasDescendant(dispAuthor, "displayed") {
+		t.Fatalf("unexpected displayed author relay: %s", dispAuthor.Serialize())
+	}
+	dispAuthor2 := mucReadMatch(t, a2, "displayed author other session", func(n *xmlstream.Node) bool {
+		return strings.EqualFold(n.Local, "message") && n.Get("id") == "disp1"
+	})
+	if dispAuthor2.Get("to") != "1@a/om2" || dispAuthor2.Get("from") != "room1@conference.a/Bob" || !mucNodeHasDescendant(dispAuthor2, "displayed") {
+		t.Fatalf("unexpected displayed author echo: %s", dispAuthor2.Serialize())
+	}
+	readers, err := st.ListRoomReadersSince(1, "")
+	if err != nil || len(readers) != 1 || readers[0].MsgID != "gm1" || readers[0].ReaderUID != 2 || readers[0].ReaderName != "Bob" {
+		t.Fatalf("room_readers after displayed = %+v, %v", readers, err)
 	}
 	bm, err := st.GetRoomMember(roomKey, 2)
 	if err != nil || bm.LastSeenAt == "" {
@@ -943,5 +956,91 @@ func TestMucCleanupPresenceMultiSession(t *testing.T) {
 	})
 	if gone.Get("to") != "1@a/om" {
 		t.Fatalf("final cleanup unavailable missing to: %s", gone.Serialize())
+	}
+}
+
+func TestRoomSeenByMultiReaderLiveAndSync(t *testing.T) {
+	_, addr, st := startTestServer(t)
+	const roomKey = "seenroom@conference.a"
+	alice, _ := mucLoginReady(t, addr, "alice", "alice-pass", "om")
+	bob, _ := mucLoginReady(t, addr, "bob", "bob-pass", "om")
+	carolID, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass")
+	if err != nil {
+		t.Fatalf("create carol: %v", err)
+	}
+	carol, _ := mucLoginReady(t, addr, "carol", "carol-pass", "om")
+
+	alice.send(`<presence to='seenroom@conference.a/Alice' owner='1' chatroom='1' chatroomname='Seen Room'><x xmlns='http://jabber.org/protocol/muc'/></presence>`)
+	_ = mucPingSync(t, alice, "seen_create")
+	if err := st.EnsureRoomMember(roomKey, 2, "M"); err != nil {
+		t.Fatalf("add bob: %v", err)
+	}
+	if err := st.EnsureRoomMember(roomKey, carolID, "M"); err != nil {
+		t.Fatalf("add carol: %v", err)
+	}
+	bob.send(`<presence to='seenroom@conference.a/Bob' chatroom='1'><x xmlns='http://jabber.org/protocol/muc'/></presence>`)
+	_ = mucPingSync(t, bob, "seen_bob_join")
+	carol.send(`<presence to='seenroom@conference.a/Carol' chatroom='1'><x xmlns='http://jabber.org/protocol/muc'/></presence>`)
+	_ = mucPingSync(t, carol, "seen_carol_join")
+
+	alice.send(`<message id='gmseen1' to='seenroom@conference.a/Alice' type='groupchat' chatroom='1'><body>hello team</body></message>`)
+	for name, tc := range map[string]*testClient{"bob": bob, "carol": carol} {
+		got := mucReadMatch(t, tc, name+" receives room message", func(n *xmlstream.Node) bool {
+			return strings.EqualFold(n.Local, "message") && n.Get("id") == "gmseen1"
+		})
+		if got.Child("body") == nil || got.Child("body").Text != "hello team" {
+			t.Fatalf("%s message body unexpected: %s", name, got.Serialize())
+		}
+	}
+
+	bob.send(`<message id='disp_seen_bob' to='seenroom@conference.a/Bob' type='groupchat' chatroom='1'><x xmlns='jabber:x:event'><displayed/><id>gmseen1</id></x></message>`)
+	gotBob := mucReadMatch(t, alice, "alice receives bob receipt", func(n *xmlstream.Node) bool {
+		return strings.EqualFold(n.Local, "message") && n.Get("id") == "disp_seen_bob"
+	})
+	if gotBob.Get("from") != "seenroom@conference.a/Bob" || gotBob.Get("to") != "1@a/om" || !mucNodeHasDescendant(gotBob, "displayed") {
+		t.Fatalf("bob receipt to author unexpected: %s", gotBob.Serialize())
+	}
+	carol.send(`<message id='disp_seen_carol' to='seenroom@conference.a/Carol' type='groupchat' chatroom='1'><x xmlns='jabber:x:event'><displayed/><id>gmseen1</id></x></message>`)
+	gotCarol := mucReadMatch(t, alice, "alice receives carol receipt", func(n *xmlstream.Node) bool {
+		return strings.EqualFold(n.Local, "message") && n.Get("id") == "disp_seen_carol"
+	})
+	if gotCarol.Get("from") != "seenroom@conference.a/Carol" || gotCarol.Get("to") != "1@a/om" || !mucNodeHasDescendant(gotCarol, "displayed") {
+		t.Fatalf("carol receipt to author unexpected: %s", gotCarol.Serialize())
+	}
+
+	// Both readers persist independently (the old single-row read_receipts
+	// primary key collapsed multi-reader seen-by).
+	readers, err := st.ListRoomReadersSince(1, "")
+	if err != nil || len(readers) != 2 {
+		t.Fatalf("ListRoomReadersSince = %+v, %v", readers, err)
+	}
+	if readers[0].ReaderName != "Bob" || readers[1].ReaderName != "Carol" {
+		t.Fatalf("room readers = %+v, want Bob, Carol", readers)
+	}
+
+	// cmd 89 room sync returns both readers as R entries.
+	out := histSendDrain(t, alice, `<message type='custom' mt='5' cmd='89' mid='GA|gmseen1|1|seenroom@conference.a|2026-12-16 00:00:00' dt=''/>`)
+	found := map[string]string{}
+	for _, ent := range strings.Split(histBodyText(t, out), ",") {
+		f := strings.Split(ent, "|")
+		if len(f) == 7 && f[0] == "R" && f[1] == "gmseen1" {
+			found[f[6]] = f[3]
+		}
+	}
+	if found["Bob"] != "2" || found["Carol"] != "3" || len(found) != 2 {
+		t.Fatalf("cmd89 room R entries = %+v body=%q", found, histBodyText(t, out))
+	}
+
+	// Fresh login receives the reader list inline in history sync.
+	fresh := histLogin(t, addr, "alice", "alice-pass", "om2")
+	out = histSendDrain(t, fresh, `<message type='custom' from='1@a/om2' mt='15' synclog='1' mday='1'/>`)
+	if !strings.Contains(out, `id="gmseen1"`) || !strings.Contains(out, `readusers="Bob, Carol"`) {
+		t.Fatalf("history sync missing readusers: %q", out)
+	}
+	// Non-author room members do not receive someone else's reader list.
+	bobFresh := histLogin(t, addr, "bob", "bob-pass", "om2")
+	out = histSendDrain(t, bobFresh, `<message type='custom' from='2@a/om2' mt='15' synclog='1' mday='1'/>`)
+	if strings.Contains(out, `readusers=`) {
+		t.Fatalf("reader list leaked to non-author: %q", out)
 	}
 }
