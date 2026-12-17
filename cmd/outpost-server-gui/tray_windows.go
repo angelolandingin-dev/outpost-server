@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows/registry"
@@ -89,31 +90,44 @@ var (
 	instanceMutex   uintptr
 )
 
-func AcquireSingleInstance(windowTitle string) bool {
-	instanceMutexMu.Lock()
-	defer instanceMutexMu.Unlock()
+func AcquireSingleInstance(windowTitle string, waitForExit bool) bool {
 	namePtr, err := syscall.UTF16PtrFromString(singleInstanceMutexName)
 	if err != nil {
 		return true
 	}
-	h, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
-	if h == 0 {
+	attempts := 1
+	if waitForExit {
+		attempts = 40 // wait up to ~10s for the previous instance to finish exiting after --updated
+	}
+	for i := 0; i < attempts; i++ {
+		instanceMutexMu.Lock()
+		h, _, callErr := procCreateMutexW.Call(0, 0, uintptr(unsafe.Pointer(namePtr)))
+		if h == 0 {
+			instanceMutexMu.Unlock()
+			return true
+		}
+		if errno, ok := callErr.(syscall.Errno); ok && errno == errorAlreadyEx {
+			_, _, _ = procCloseHandle.Call(h)
+			instanceMutexMu.Unlock()
+			if waitForExit && i+1 < attempts {
+				time.Sleep(250 * time.Millisecond)
+				continue
+			}
+			if titlePtr, err := syscall.UTF16PtrFromString(windowTitle); err == nil {
+				hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
+				if hwnd != 0 {
+					_, _, _ = procShowWindow.Call(hwnd, swRestore)
+					_, _, _ = procShowWindow.Call(hwnd, swShow)
+					_, _, _ = procSetForegroundWindow.Call(hwnd)
+				}
+			}
+			return false
+		}
+		instanceMutex = h
+		instanceMutexMu.Unlock()
 		return true
 	}
-	if errno, ok := callErr.(syscall.Errno); ok && errno == errorAlreadyEx {
-		_, _, _ = procCloseHandle.Call(h)
-		if titlePtr, err := syscall.UTF16PtrFromString(windowTitle); err == nil {
-			hwnd, _, _ := procFindWindowW.Call(0, uintptr(unsafe.Pointer(titlePtr)))
-			if hwnd != 0 {
-				_, _, _ = procShowWindow.Call(hwnd, swRestore)
-				_, _, _ = procShowWindow.Call(hwnd, swShow)
-				_, _, _ = procSetForegroundWindow.Call(hwnd)
-			}
-		}
-		return false
-	}
-	instanceMutex = h
-	return true
+	return false
 }
 
 func ReleaseSingleInstance() {

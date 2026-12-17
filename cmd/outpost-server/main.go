@@ -21,7 +21,7 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 )
 
-var programVersion = "0.4.0"
+var programVersion = "0.4.1"
 
 var valueFlagsBeforeCmd = map[string]bool{
 	"config":           true,

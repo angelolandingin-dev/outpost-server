@@ -25,6 +25,7 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
 	"github.com/angelolandingin-dev/outpost-server/internal/server"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
+	"github.com/angelolandingin-dev/outpost-server/internal/updater"
 )
 
 const (
@@ -43,15 +44,22 @@ type Options struct {
 	Version      string
 	Controller   *server.Controller
 	DesktopToken string
+	Updater      *updater.Client
+	ApplyUpdate  func(ctx context.Context, downloadURL string, onProgress func(updater.Progress)) error
 }
 
 type handler struct {
 	version      string
 	ctrl         *server.Controller
 	desktopToken string
+	updater      *updater.Client
+	applyUpdate  func(ctx context.Context, downloadURL string, onProgress func(updater.Progress)) error
 	secret       []byte
 	limiter      *loginRateLimiter
 	mux          *http.ServeMux
+
+	updateMu       sync.Mutex
+	updateProgress updater.Progress
 }
 
 type authUserDTO struct {
@@ -126,15 +134,22 @@ func NewHandler(opts Options) http.Handler {
 	}
 	ver := strings.TrimSpace(opts.Version)
 	if ver == "" {
-		ver = "0.4.0"
+		ver = "0.4.1"
+	}
+	upd := opts.Updater
+	if upd == nil {
+		upd = updater.NewClient()
 	}
 	h := &handler{
-		version:      ver,
-		ctrl:         opts.Controller,
-		desktopToken: opts.DesktopToken,
-		secret:       secret,
-		limiter:      newLoginRateLimiter(rateLimitMax, rateLimitWindow),
-		mux:          http.NewServeMux(),
+		version:        ver,
+		ctrl:           opts.Controller,
+		desktopToken:   opts.DesktopToken,
+		updater:        upd,
+		applyUpdate:    opts.ApplyUpdate,
+		secret:         secret,
+		limiter:        newLoginRateLimiter(rateLimitMax, rateLimitWindow),
+		mux:            http.NewServeMux(),
+		updateProgress: updater.Progress{Stage: "idle"},
 	}
 	h.registerRoutes()
 	return h
@@ -205,6 +220,10 @@ func (h *handler) registerRoutes() {
 	h.mux.HandleFunc("GET /api/config", h.requireAuth(h.handleGetConfig))
 	h.mux.HandleFunc("PUT /api/config", h.requireAuth(h.handleUpdateConfig))
 	h.mux.HandleFunc("POST /api/tls/regenerate", h.requireAuth(h.handleRegenerateTLS))
+
+	h.mux.HandleFunc("GET /api/updates", h.requireAuth(h.handleGetUpdates))
+	h.mux.HandleFunc("GET /api/updates/progress", h.requireAuth(h.handleGetUpdateProgress))
+	h.mux.HandleFunc("POST /api/updates/apply", h.requireAuth(h.handleApplyUpdate))
 
 	// Fallback for unknown /api/* paths so they return JSON 404 instead of static UI.
 	h.mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
@@ -1405,6 +1424,93 @@ func (h *handler) handleRegenerateTLS(w http.ResponseWriter, r *http.Request, _ 
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":  true,
 		"tls": info,
+	})
+}
+
+// --- Release updater handlers ---
+
+func (h *handler) handleGetUpdates(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	q := r.URL.Query()
+	force := q.Get("force") == "1" || strings.EqualFold(q.Get("force"), "true")
+	includePre := h.ctrl.Config().IncludePrereleases
+	if raw := strings.TrimSpace(q.Get("prerelease")); raw != "" {
+		includePre = raw == "1" || strings.EqualFold(raw, "true")
+	}
+
+	info := h.updater.Check(r.Context(), h.version, includePre, force)
+	info.CanApply = h.applyUpdate != nil && info.DownloadURL != ""
+
+	h.updateMu.Lock()
+	prog := h.updateProgress
+	h.updateMu.Unlock()
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"info":     info,
+		"progress": prog,
+	})
+}
+
+func (h *handler) handleGetUpdateProgress(w http.ResponseWriter, _ *http.Request, _ *store.User) {
+	h.updateMu.Lock()
+	prog := h.updateProgress
+	h.updateMu.Unlock()
+	writeJSON(w, http.StatusOK, prog)
+}
+
+func (h *handler) handleApplyUpdate(w http.ResponseWriter, r *http.Request, _ *store.User) {
+	if h.applyUpdate == nil {
+		writeError(w, http.StatusBadRequest, "in-place updates are only available inside Outpost Server Manager")
+		return
+	}
+	var req struct {
+		DownloadURL string `json:"downloadUrl"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	dlURL := strings.TrimSpace(req.DownloadURL)
+	if dlURL == "" {
+		writeError(w, http.StatusBadRequest, "downloadUrl is required")
+		return
+	}
+
+	h.updateMu.Lock()
+	if h.updateProgress.Active {
+		prog := h.updateProgress
+		h.updateMu.Unlock()
+		writeJSON(w, http.StatusConflict, map[string]any{
+			"error":    "an update is already in progress",
+			"progress": prog,
+		})
+		return
+	}
+	h.updateProgress = updater.Progress{Active: true, Stage: "downloading"}
+	prog := h.updateProgress
+	h.updateMu.Unlock()
+
+	h.ctrl.Logf("info", "starting self-update from %s", dlURL)
+	go func() {
+		err := h.applyUpdate(context.Background(), dlURL, func(p updater.Progress) {
+			h.updateMu.Lock()
+			h.updateProgress = p
+			h.updateMu.Unlock()
+		})
+		if err != nil {
+			h.ctrl.Logf("error", "self-update failed: %v", err)
+			h.updateMu.Lock()
+			h.updateProgress = updater.Progress{
+				Active: false,
+				Stage:  "error",
+				Error:  err.Error(),
+			}
+			h.updateMu.Unlock()
+		}
+	}()
+
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":       true,
+		"progress": prog,
 	})
 }
 

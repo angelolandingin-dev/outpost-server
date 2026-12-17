@@ -123,6 +123,7 @@
         <button type="button" class="nav-item" data-view="settings">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
           <span>Settings</span>
+          <span id="navUpdateDot" class="nav-update-dot hidden" title="Update available"></span>
         </button>
       </nav>
 
@@ -517,6 +518,35 @@
                   <span>Launch Outpost Server Manager when Windows starts</span>
                 </label>
               </div>
+            </fieldset>
+
+            <fieldset class="settings-group">
+              <legend>Updates</legend>
+              <div class="cert-box update-box">
+                <div class="cert-head">
+                  <div class="update-head-meta">
+                    <span id="updateVersionLabel" class="cert-title mono">v0.4.1</span>
+                    <span id="updateStatusBadge" class="badge">Not checked</span>
+                  </div>
+                  <div class="header-actions">
+                    <a id="updateReleaseLink" class="btn btn-ghost btn-xs hidden" href="#" target="_blank" rel="noopener noreferrer">GitHub release</a>
+                    <button id="checkUpdatesBtn" type="button" class="btn btn-ghost btn-xs">Check now</button>
+                    <button id="applyUpdateBtn" type="button" class="btn btn-primary btn-xs hidden">Download &amp; restart</button>
+                  </div>
+                </div>
+                <p id="updateMetaText" class="update-meta">Checks GitHub Releases for new Outpost Server builds.</p>
+                <div id="updateProgressWrap" class="update-progress hidden">
+                  <div class="progress-track">
+                    <div id="updateProgressFill" class="progress-fill"></div>
+                  </div>
+                  <span id="updateProgressLabel" class="update-meta mono">Downloading…</span>
+                </div>
+                <pre id="updateNotesBox" class="update-notes hidden"></pre>
+              </div>
+              <label class="check-row">
+                <input id="cfgIncludePrereleases" type="checkbox" />
+                <span>Include pre-release builds when checking for updates</span>
+              </label>
             </fieldset>
 
             <div id="settingsSaveBar" class="save-bar hidden">
