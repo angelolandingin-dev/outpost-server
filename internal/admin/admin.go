@@ -561,13 +561,10 @@ func (h *handler) buildStatusResponse() (map[string]any, error) {
 		sessions = srv.ListSessions()
 	}
 	xmppListen := h.ctrl.ListenAddr()
+	connectAddresses := config.DetectConnectAddresses(xmppListen, cfg.PublicHost)
 	connectHost := xmppListen
-	if pub := strings.TrimSpace(cfg.PublicHost); pub != "" {
-		if _, port, err := net.SplitHostPort(xmppListen); err == nil && port != "" {
-			connectHost = net.JoinHostPort(pub, port)
-		} else {
-			connectHost = pub
-		}
+	if len(connectAddresses) > 0 {
+		connectHost = connectAddresses[0].Address
 	}
 	disk := measureDiskUsage(cfg)
 	groups := stats.Groups
@@ -575,14 +572,15 @@ func (h *handler) buildStatusResponse() (map[string]any, error) {
 		groups = []string{}
 	}
 	return map[string]any{
-		"version":         h.version,
-		"companyName":     cfg.CompanyName,
-		"domain":          cfg.Domain,
-		"running":         running,
-		"canControl":      true,
-		"restartRequired": h.ctrl.RestartRequired(),
-		"xmppListen":      xmppListen,
-		"connectHost":     connectHost,
+		"version":          h.version,
+		"companyName":      cfg.CompanyName,
+		"domain":           cfg.Domain,
+		"running":          running,
+		"canControl":       true,
+		"restartRequired":  h.ctrl.RestartRequired(),
+		"xmppListen":       xmppListen,
+		"connectHost":      connectHost,
+		"connectAddresses": connectAddresses,
 		"adminListen":     cfg.AdminListen,
 		"relayEnabled":    !cfg.NoRelay,
 		"relayListen":     cfg.RelayListen,

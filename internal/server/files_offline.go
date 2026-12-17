@@ -204,14 +204,15 @@ func (s *Server) startServerSend(c *Conn, self connSnapshot, off *serverOffer) {
 	}
 	r.RegisterHash(off.hash, pendingRelayTTL, off.size)
 	fromJID := "streamer." + s.cfg.Domain
+	relayHost := c.relayHost()
 	bsID := "bs_" + randomHex(8)
 	iq := xmlstream.New("iq", "type", "set", "id", bsID, "from", fromJID, "to", self.fullJID)
 	q := xmlstream.NewNS("query", nsByteStreams, "sid", off.sid)
 	q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
-		"jid", fromJID, "host", s.cfg.RelayHost(), "port", strconv.Itoa(r.PlainPort())))
+		"jid", fromJID, "host", relayHost, "port", strconv.Itoa(r.PlainPort())))
 	if tp := r.TLSPort(); tp > 0 && s.getTLSConfig() != nil {
 		q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
-			"jid", fromJID, "host", s.cfg.RelayHost(), "port", strconv.Itoa(tp), "ssl", "1"))
+			"jid", fromJID, "host", relayHost, "port", strconv.Itoa(tp), "ssl", "1"))
 	}
 	iq.AddChild(q)
 	if err := c.writeNode(iq); err != nil {

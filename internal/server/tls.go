@@ -117,6 +117,35 @@ func generateSelfSignedCert(cfg config.Config, certPath, keyPath string) (tls.Ce
 			dnsNames = append(dnsNames, host)
 		}
 	}
+	ipAddrs := []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")}
+	seenIP := map[string]bool{"127.0.0.1": true, "::1": true}
+	addIP := func(ip net.IP) {
+		if ip == nil || ip.IsUnspecified() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
+			return
+		}
+		if ip4 := ip.To4(); ip4 != nil {
+			ip = ip4
+		}
+		key := ip.String()
+		if !seenIP[key] {
+			seenIP[key] = true
+			ipAddrs = append(ipAddrs, ip)
+		}
+	}
+	if pub := strings.TrimSpace(cfg.PublicHost); pub != "" {
+		if ip := net.ParseIP(pub); ip != nil {
+			addIP(ip)
+		} else {
+			dnsNames = append(dnsNames, pub)
+		}
+	}
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		for _, a := range addrs {
+			if ipNet, ok := a.(*net.IPNet); ok {
+				addIP(ipNet.IP)
+			}
+		}
+	}
 	org := strings.TrimSpace(cfg.CompanyName)
 	if org == "" {
 		org = config.DefaultCompanyName
@@ -135,7 +164,7 @@ func generateSelfSignedCert(cfg config.Config, certPath, keyPath string) (tls.Ce
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
 		DNSNames:              dnsNames,
-		IPAddresses:           []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")},
+		IPAddresses:           ipAddrs,
 	}
 
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)

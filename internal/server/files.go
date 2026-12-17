@@ -551,13 +551,26 @@ func (c *Conn) handleByteStreamIQ(n, query *xmlstream.Node, typ string) bool {
 	return true
 }
 
+func (c *Conn) relayHost() string {
+	if c == nil || c.srv == nil {
+		return "127.0.0.1"
+	}
+	c.stateMu.Lock()
+	nc := c.nc
+	c.stateMu.Unlock()
+	if nc != nil {
+		return c.srv.cfg.RelayHostForLocalAddr(nc.LocalAddr())
+	}
+	return c.srv.cfg.RelayHost()
+}
+
 func (c *Conn) answerStreamHostGet(n *xmlstream.Node, self connSnapshot, streamer string) bool {
 	r := c.srv.FileRelay()
 	if r == nil || r.PlainPort() == 0 {
 		c.replyFileIQError(n, streamer, "service-unavailable", "cancel")
 		return true
 	}
-	host := c.srv.cfg.RelayHost()
+	host := c.relayHost()
 	q := xmlstream.NewNS("query", nsByteStreams)
 	q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
 		"jid", streamer, "host", host, "port", strconv.Itoa(r.PlainPort())))

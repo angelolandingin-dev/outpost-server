@@ -168,16 +168,17 @@ func (s *Server) maybePushRoomBytestream(uid int64, rt *roomTransfer) {
 			"enc", "0",
 			"chatroom", "1",
 		)
+		relayHost := rc.relayHost()
 		q := xmlstream.NewNS("query", nsByteStreams, "sid", rt.sid)
 		q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
 			"jid", streamer,
-			"host", s.cfg.RelayHost(),
+			"host", relayHost,
 			"port", strconv.Itoa(r.PlainPort()),
 		))
 		if tp := r.TLSPort(); tp > 0 && s.getTLSConfig() != nil {
 			q.AddChild(xmlstream.NewNS("streamhost", nsByteStreams,
 				"jid", streamer,
-				"host", s.cfg.RelayHost(),
+				"host", relayHost,
 				"port", strconv.Itoa(tp), "ssl", "1",
 			))
 		}
