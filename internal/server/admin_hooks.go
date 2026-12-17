@@ -114,10 +114,15 @@ func (s *Server) DisconnectUser(userID int64) int {
 		return 0
 	}
 	conns := s.connsOf(userID)
+	closed := 0
 	for _, c := range conns {
+		if c.snapshot().closed {
+			continue
+		}
 		c.Close()
+		closed++
 	}
-	return len(conns)
+	return closed
 }
 
 // TLSInfo inspects the server's active TLS configuration.
