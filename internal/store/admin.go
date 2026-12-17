@@ -117,10 +117,10 @@ func (s *Store) UpdateUserAdmin(u User) error {
 // DeleteUser permanently deletes a user account and dependent rows inside a
 // single transaction. It refuses to delete the last active admin.
 //
-// Foreign-key handling for schema v1..v6:
+// Foreign-key handling for schema v1..v7:
 //   - room_members, offline_messages, offline_files, starred_messages, dm_pins,
-//     read_receipts, user_settings are deleted explicitly (in addition to
-//     ON DELETE CASCADE).
+//     read_receipts, room_readers, user_settings are deleted explicitly (in
+//     addition to ON DELETE CASCADE).
 //   - rooms.created_by references users(id) without cascade: ownership of any
 //     room created by the deleted user is transferred to another remaining
 //     active room member, an active admin, or another remaining user; if no
@@ -214,6 +214,7 @@ func (s *Store) DeleteUser(id int64) error {
 		`DELETE FROM starred_messages WHERE user_id = ?`,
 		`DELETE FROM dm_pins WHERE user_id = ? OR peer_id = ?`,
 		`DELETE FROM read_receipts WHERE user_id = ?`,
+		`DELETE FROM room_readers WHERE owner_uid = ? OR reader_uid = ?`,
 		`DELETE FROM user_settings WHERE user_id = ?`,
 		`DELETE FROM messages WHERE sender_id = ?`,
 	}

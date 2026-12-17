@@ -275,17 +275,85 @@ func (s *Server) recordDirectMessage(self connSnapshot, n *xmlstream.Node, targe
 	s.recordMessageEvent(self, n, "dm", convoKey, targetID)
 }
 
+func roomReaderDisplayName(s string) string {
+	s = strings.TrimSpace(historySanitizeField(s))
+	if s == "" {
+		s = "User"
+	}
+	if r := []rune(s); len(r) > 80 {
+		s = string(r[:80])
+	}
+	return s
+}
+
+// recordRoomDisplayed persists per-reader room read receipts and returns the
+// message ID -> owner user ID map for newly recorded readers (used to relay
+// live seen-by receipts to the message author).
+func (s *Server) recordRoomDisplayed(self connSnapshot, xEv *xmlstream.Node, roomKey string) map[string]int64 {
+	st := s.st
+	if st == nil || xEv == nil || self.user.ID <= 0 {
+		return nil
+	}
+	idText := historyXEventID(xEv)
+	if idText == "" {
+		return nil
+	}
+	ids := make([]string, 0, 4)
+	seen := make(map[string]struct{}, 4)
+	for _, rawID := range strings.Split(idText, ",") {
+		id := strings.TrimSpace(rawID)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		if len(ids) >= 100 {
+			break
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	owners, err := st.RoomMessageOwners(roomKey, ids)
+	if err != nil || len(owners) == 0 {
+		return nil
+	}
+	readerName := roomReaderDisplayName(historyDisplayName(self.user))
+	now := historyNowUTC()
+	changedOwners := make(map[string]int64)
+	for _, id := range ids {
+		owner := owners[id]
+		if owner <= 0 || owner == self.user.ID {
+			continue
+		}
+		changed, err := st.UpsertRoomReader(owner, roomKey, id, self.user.ID, readerName, now)
+		if err != nil || !changed {
+			continue
+		}
+		changedOwners[id] = owner
+	}
+	return changedOwners
+}
+
 // recordRoomMessage persists a room groupchat event for convo_type="room".
-// Called by handleRoomMessage after membership/authorization checks.
-func (s *Server) recordRoomMessage(self connSnapshot, n *xmlstream.Node, roomKey string) {
+// Called by handleRoomMessage after membership/authorization checks. For
+// displayed receipts it returns the newly recorded message ID -> author map.
+func (s *Server) recordRoomMessage(self connSnapshot, n *xmlstream.Node, roomKey string) map[string]int64 {
 	if n == nil || s.st == nil || !self.hasUser || self.user.ID <= 0 {
-		return
+		return nil
 	}
 	roomKey = strings.ToLower(bareOf(strings.TrimSpace(roomKey)))
 	if roomKey == "" {
-		return
+		return nil
+	}
+	if xEv := findXEvent(n); xEv != nil && xEv.Child("displayed") != nil {
+		return s.recordRoomDisplayed(self, xEv, roomKey)
 	}
 	s.recordMessageEvent(self, n, "room", roomKey, 0)
+	return nil
 }
 
 func (s *Server) canModerateMessage(self connSnapshot, convoType, convoKey string, row *store.StoredMessage) bool {
@@ -392,7 +460,7 @@ func (s *Server) recordMessageEvent(self connSnapshot, n *xmlstream.Node, convoT
 				}
 			}
 		}
-		if xEv.Child("displayed") != nil {
+		if xEv.Child("displayed") != nil && convoType != "room" {
 			if idText := historyXEventID(xEv); idText != "" {
 				for _, rawID := range strings.Split(idText, ",") {
 					id := strings.TrimSpace(rawID)
@@ -673,6 +741,19 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 	sent := 0
 	lastID := ""
 	if err == nil {
+		var outgoingRoomIDs []string
+		for i := range rows {
+			r := &rows[i]
+			if r.ConvoType == "room" && r.SenderID == self.user.ID && !r.IsDeleted && strings.TrimSpace(r.MsgID) != "" {
+				outgoingRoomIDs = append(outgoingRoomIDs, r.MsgID)
+			}
+		}
+		readersByMsg := map[string][]string{}
+		if len(outgoingRoomIDs) > 0 {
+			if readers, rerr := st.RoomReadersForMessages(self.user.ID, outgoingRoomIDs); rerr == nil {
+				readersByMsg = readers
+			}
+		}
 		displayCache := map[int64]string{}
 		roomNameCache := map[string]string{}
 		lookupDisplay := func(uid int64) string {
@@ -718,6 +799,11 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 				)
 				if roomName != "" {
 					msg.Set("rname", roomName)
+				}
+				if row.SenderID == self.user.ID {
+					if readers := readersByMsg[row.MsgID]; len(readers) > 0 {
+						msg.Set("readusers", strings.Join(readers, ", "))
+					}
 				}
 			} else {
 				other := historyOtherParty(row, self.user.ID)
@@ -1240,6 +1326,31 @@ func (c *Conn) handleReadSyncCommand(n *xmlstream.Node, self connSnapshot, cmd s
 	if err != nil {
 		receipts = nil
 	}
+	if readers, rerr := st.ListRoomReadersSince(self.user.ID, since); rerr == nil {
+		for _, rr := range readers {
+			receipts = append(receipts, store.ReadReceipt{
+				UserID:    rr.OwnerUID,
+				MsgID:     rr.MsgID,
+				RMType:    "R",
+				RoomKey:   rr.RoomKey,
+				ActorUID:  rr.ReaderUID,
+				ActorName: rr.ReaderName,
+				UpdatedAt: rr.SeenAt,
+			})
+		}
+	}
+	sort.Slice(receipts, func(i, j int) bool {
+		if receipts[i].UpdatedAt != receipts[j].UpdatedAt {
+			return receipts[i].UpdatedAt < receipts[j].UpdatedAt
+		}
+		if receipts[i].MsgID != receipts[j].MsgID {
+			return receipts[i].MsgID < receipts[j].MsgID
+		}
+		if receipts[i].RMType != receipts[j].RMType {
+			return receipts[i].RMType < receipts[j].RMType
+		}
+		return receipts[i].ActorUID < receipts[j].ActorUID
+	})
 	if len(receipts) > historyMaxReceiptEntries {
 		receipts = receipts[:historyMaxReceiptEntries]
 	}

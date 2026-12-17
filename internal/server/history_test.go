@@ -755,7 +755,8 @@ func TestHistoryRoomMessagePersistenceAndRoomSync(t *testing.T) {
 		t.Fatalf("room delete failed: %+v", row)
 	}
 
-	// Room receipts stored in read_receipts for owner Alice.
+	// Room acks stay in read_receipts while per-reader seen-by rows live in
+	// room_readers (multiple readers per message must not collide).
 	recs, _ := st.ListReadReceiptsSince(1, "")
 	codes := map[string]bool{}
 	for _, r := range recs {
@@ -763,8 +764,15 @@ func TestHistoryRoomMessagePersistenceAndRoomSync(t *testing.T) {
 			codes[r.RMType] = true
 		}
 	}
-	if !codes["GA"] || !codes["R"] {
-		t.Fatalf("expected GA/R room receipts for rmsg2, got %+v", codes)
+	readers, _ := st.ListRoomReadersSince(1, "")
+	foundReader := false
+	for _, rr := range readers {
+		if rr.MsgID == "rmsg2" && rr.RoomKey == room && rr.ReaderUID == 2 && rr.ReaderName == "Bob" {
+			foundReader = true
+		}
+	}
+	if !codes["GA"] || !foundReader {
+		t.Fatalf("expected GA receipt + R room reader for rmsg2, got codes=%+v readers=%+v", codes, readers)
 	}
 	row, _ = st.FindMessage("room", room, "rmsg2")
 	tbl := "M" + row.CreatedAt[0:4] + row.CreatedAt[5:7]
@@ -911,18 +919,18 @@ func TestHistoryDeliveredStarRemovedVotesAndRoomActorColumns(t *testing.T) {
 	const room = "room1@conference.a"
 	srv.recordRoomMessage(aliceSnap, parse(`<message type='groupchat' id='r1' to='room1@conference.a/Alice'><body>room hi</body></message>`), room)
 	srv.recordRoomMessage(bobSnap, parse(`<message type='groupchat' to='room1@conference.a/Bob'><x xmlns='jabber:x:event'><displayed/><id>r1</id></x></message>`), room)
-	recs, _ = st.ListReadReceiptsSince(1, "")
+	readers, _ := st.ListRoomReadersSince(1, "")
 	foundRoomR := false
-	for _, r := range recs {
-		if r.MsgID == "r1" && r.RMType == "R" {
-			if r.RoomKey != room || r.ActorUID != 2 || r.ActorName != "Bob" {
-				t.Fatalf("room R receipt columns = %+v", r)
+	for _, rr := range readers {
+		if rr.MsgID == "r1" {
+			if rr.RoomKey != room || rr.ReaderUID != 2 || rr.ReaderName != "Bob" {
+				t.Fatalf("room reader row = %+v", rr)
 			}
 			foundRoomR = true
 		}
 	}
 	if !foundRoomR {
-		t.Fatalf("room R receipt not stored with actor columns: %+v", recs)
+		t.Fatalf("room reader row not stored: %+v", readers)
 	}
 	out = histSendDrain(t, alice, `<message type='custom' mt='5' cmd='89' mid='R|r1' chatroom='1' dt=''/>`)
 	body := histBodyText(t, out)
