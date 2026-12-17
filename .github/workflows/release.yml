@@ -19,6 +19,9 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
 
       - name: Determine version
         id: v
@@ -41,13 +44,16 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${IS_PRE}" >> "$GITHUB_OUTPUT"
 
+      - name: JS syntax check
+        run: node --check internal/admin/ui/app.js
+
       - name: Vet
         run: go vet ./...
 
       - name: Test
         run: go test -race ./...
 
-      - name: Build cross-platform binaries
+      - name: Build cross-platform CLI binaries
         env:
           VERSION: ${{ steps.v.outputs.version }}
         run: |
@@ -61,12 +67,38 @@ jobs:
               -ldflags "-s -w -X main.programVersion=${VERSION}" \
               -o "$out" ./cmd/outpost-server
           done
-          (cd dist && sha256sum outpost-server-* > SHA256SUMS.txt && ls -lh)
+
+      - name: Embed Windows icon resource (.syso)
+        run: |
+          go install github.com/akavel/rsrc@latest
+          "$(go env GOPATH)/bin/rsrc" -arch amd64 -ico assets/outpost-server.ico -o cmd/outpost-server-gui/rsrc_windows_amd64.syso
+
+      - name: Build Windows Desktop Manager (Wails v2)
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          go vet -tags desktop,production ./cmd/outpost-server-gui
+          go build -tags desktop,production -trimpath \
+            -ldflags "-s -w -H windowsgui -X main.AppVersion=${VERSION}" \
+            -o dist/Outpost-Server-Manager-windows-amd64.exe ./cmd/outpost-server-gui
+
+      - name: Build Windows Installer (NSIS)
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis
+          makensis -DAPP_VERSION="${VERSION}" installer/outpost-server.nsi
+          (cd dist && sha256sum outpost-server-* Outpost-Server-Manager-windows-amd64.exe "Outpost-Server-Setup-v${VERSION}.exe" > SHA256SUMS.txt && ls -lh)
 
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.v.outputs.tag }}
+          VERSION: ${{ steps.v.outputs.version }}
           IS_PRE: ${{ steps.v.outputs.prerelease }}
           TARGET_SHA: ${{ github.sha }}
         shell: bash
@@ -75,6 +107,15 @@ jobs:
             echo "release $TAG already exists"
             exit 0
           fi
-          ARGS=("$TAG" dist/outpost-server-* dist/SHA256SUMS.txt --title "Outpost Server ${TAG}" --target "${TARGET_SHA}" --generate-notes)
+          ARGS=(
+            "$TAG"
+            "dist/Outpost-Server-Setup-v${VERSION}.exe"
+            dist/Outpost-Server-Manager-windows-amd64.exe
+            dist/outpost-server-*
+            dist/SHA256SUMS.txt
+            --title "Outpost Server ${TAG}"
+            --target "${TARGET_SHA}"
+            --generate-notes
+          )
           if [[ "$IS_PRE" == "true" ]]; then ARGS+=(--prerelease); fi
           gh release create "${ARGS[@]}"

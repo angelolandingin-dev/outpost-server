@@ -65,6 +65,7 @@ type Server struct {
 	st           *store.Store
 	Log          *log.Logger
 	writeTimeout time.Duration
+	startedAt    time.Time
 
 	tlsMu     sync.RWMutex
 	tlsConfig *tls.Config
@@ -95,6 +96,7 @@ func New(cfg config.Config, st *store.Store, logger *log.Logger) *Server {
 		st:           st,
 		Log:          logger,
 		writeTimeout: defaultWriteTimeout,
+		startedAt:    time.Now().UTC(),
 		conns:        make(map[int64]map[*Conn]struct{}),
 		allActive:    make(map[*Conn]struct{}),
 		listeners:    make(map[net.Listener]struct{}),
@@ -111,6 +113,8 @@ func New(cfg config.Config, st *store.Store, logger *log.Logger) *Server {
 
 func (s *Server) Config() config.Config { return s.cfg }
 func (s *Server) Store() *store.Store   { return s.st }
+func (s *Server) StartedAt() time.Time  { return s.startedAt }
+func (s *Server) Uptime() time.Duration { return time.Since(s.startedAt) }
 
 func (s *Server) SetTLSConfig(tc *tls.Config) {
 	s.tlsMu.Lock()
@@ -252,6 +256,10 @@ func (s *Server) HandleConn(nc net.Conn) {
 func (s *Server) handleConn(nc net.Conn) {
 	sendCh := make(chan string, sendQueueCap)
 	writeDone := make(chan struct{})
+	peerAddr := ""
+	if nc != nil && nc.RemoteAddr() != nil {
+		peerAddr = nc.RemoteAddr().String()
+	}
 	c := &Conn{
 		srv:         s,
 		nc:          nc,
@@ -260,6 +268,8 @@ func (s *Server) handleConn(nc net.Conn) {
 		writeDone:   writeDone,
 		sessionID:   randomHex(8),
 		streamID:    randomHex(4),
+		connectedAt: time.Now().UTC(),
+		peerAddr:    peerAddr,
 		joinedRooms: make(map[string]string),
 	}
 
@@ -296,6 +306,8 @@ type Conn struct {
 	// stateMu protects all mutable connection/session fields below.
 	stateMu       sync.Mutex
 	nc            net.Conn
+	connectedAt   time.Time
+	peerAddr      string
 	sendCh        chan string
 	sendClosed    bool
 	writeDone     chan struct{}
@@ -381,8 +393,12 @@ func (c *Conn) isClosed() bool {
 
 func (c *Conn) remoteAddr() string {
 	c.stateMu.Lock()
+	addr := c.peerAddr
 	nc := c.nc
 	c.stateMu.Unlock()
+	if addr != "" {
+		return addr
+	}
 	if nc == nil || nc.RemoteAddr() == nil {
 		return ""
 	}

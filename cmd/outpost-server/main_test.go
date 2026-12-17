@@ -34,6 +34,11 @@ func TestExtractSubcommand(t *testing.T) {
 			wantArgs: []string{"-listen", "127.0.0.1:15121"},
 		},
 		{
+			in:       []string{"-admin-listen", "127.0.0.1:15123", "serve", "-no-admin"},
+			wantCmd:  "serve",
+			wantArgs: []string{"-admin-listen", "127.0.0.1:15123", "-no-admin"},
+		},
+		{
 			in:       []string{"version"},
 			wantCmd:  "version",
 			wantArgs: []string{},

@@ -18,13 +18,27 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: JS syntax check
+        run: node --check internal/admin/ui/app.js
       - name: Vet
         run: go vet ./...
       - name: Test
         run: go test -race ./...
-      - name: Build
+      - name: Build CLI
         shell: bash
         run: |
           ext=""
           if [[ "${RUNNER_OS}" == "Windows" ]]; then ext=".exe"; fi
           go build -trimpath -o "outpost-server${ext}" ./cmd/outpost-server
+      - name: Vet & Build Windows Desktop Manager
+        shell: bash
+        env:
+          GOOS: windows
+          GOARCH: amd64
+          CGO_ENABLED: "0"
+        run: |
+          go vet -tags desktop,production ./cmd/outpost-server-gui
+          go build -tags desktop,production -trimpath -ldflags "-s -w -H windowsgui" -o Outpost-Server-Manager-windows-amd64.exe ./cmd/outpost-server-gui

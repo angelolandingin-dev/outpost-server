@@ -7,8 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log"
-	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -16,17 +15,19 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/angelolandingin-dev/outpost-server/internal/admin"
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
 	"github.com/angelolandingin-dev/outpost-server/internal/server"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 )
 
-var programVersion = "0.3.0"
+var programVersion = "0.4.0"
 
 var valueFlagsBeforeCmd = map[string]bool{
 	"config":           true,
 	"data":             true,
 	"listen":           true,
+	"admin-listen":     true,
 	"tls-cert":         true,
 	"tls-key":          true,
 	"relay-listen":     true,
@@ -126,6 +127,8 @@ func cmdServe(args []string) error {
 	maxFileBytes := fs.Int64("max-file-bytes", 0, "max file transfer size in bytes (default 104857600)")
 	maxPhotoBytes := fs.Int64("max-photo-bytes", 0, "max profile/room photo size in bytes (default 5242880)")
 	noRelay := fs.Bool("no-relay", false, "disable the file relay listeners")
+	adminListen := fs.String("admin-listen", "", "admin web UI HTTP listen address (default 127.0.0.1:15123)")
+	noAdmin := fs.Bool("no-admin", false, "disable the embedded admin web UI HTTP server")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -172,6 +175,12 @@ func cmdServe(args []string) error {
 	if *noRelay {
 		cfg.NoRelay = true
 	}
+	if *adminListen != "" {
+		cfg.AdminListen = *adminListen
+	}
+	if *noAdmin {
+		cfg.NoAdmin = true
+	}
 
 	if cfg.NoTLS && cfg.RequireTLS {
 		return errors.New("cannot combine -no-tls with -require-tls")
@@ -180,50 +189,50 @@ func cmdServe(args []string) error {
 		return errors.New("refusing non-loopback bind with -no-tls without -allow-insecure-remote")
 	}
 
-	tlsCfg, err := server.LoadOrGenerateTLSConfig(cfg)
-	if err != nil {
-		return err
-	}
-
 	st, err := store.Open(cfg.DBPath())
 	if err != nil {
 		return err
 	}
 	defer st.Close()
 
-	ln, err := net.Listen("tcp", cfg.Listen)
-	if err != nil {
+	ctrl := server.NewController(*cfgPath, cfg, st, os.Stdout)
+	if err := ctrl.Start(); err != nil {
 		return err
 	}
-	logger := log.New(os.Stdout, "", log.LstdFlags)
-	srv := server.New(cfg, st, logger)
-	srv.SetTLSConfig(tlsCfg)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	if !cfg.NoRelay {
-		if err := srv.StartFileRelay(ctx); err != nil {
-			logger.Printf("warning: file relay disabled: %v", err)
-		}
-	}
-	logger.Printf("outpost-server %s listening on %s (domain=%s, tls=%v, data=%s)",
-		programVersion, ln.Addr(), cfg.Domain, tlsCfg != nil, cfg.ResolveDataDir())
 
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ctx, ln) }()
-	select {
-	case <-ctx.Done():
-		logger.Println("shutting down")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := srv.Shutdown(shutCtx); err != nil {
-			logger.Printf("shutdown timed out: %v", err)
+	var adminSrv *http.Server
+	if !cfg.NoAdmin {
+		adminHandler := admin.NewHandler(admin.Options{
+			Version:    programVersion,
+			Controller: ctrl,
+		})
+		adminLn, srv, err := admin.StartHTTPServer(ctx, cfg.AdminListen, adminHandler)
+		if err != nil {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = ctrl.Stop(shutCtx)
+			cancel()
+			return fmt.Errorf("admin web UI listen %s: %w", cfg.AdminListen, err)
 		}
-		<-errCh
-		return nil
-	case err := <-errCh:
-		return err
+		adminSrv = srv
+		ctrl.Logf("info", "admin web UI listening on http://%s", adminLn.Addr().String())
 	}
+
+	<-ctx.Done()
+	ctrl.Logf("info", "shutting down")
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if adminSrv != nil {
+		if err := adminSrv.Shutdown(shutCtx); err != nil {
+			ctrl.Logf("warn", "admin HTTP shutdown error: %v", err)
+		}
+	}
+	if err := ctrl.Stop(shutCtx); err != nil {
+		ctrl.Logf("warn", "shutdown timed out: %v", err)
+	}
+	return nil
 }
 
 func cmdAddUser(args []string) error {

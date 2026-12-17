@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -19,6 +20,20 @@ import (
 
 	"github.com/angelolandingin-dev/outpost-server/internal/config"
 )
+
+// TLSInfo describes the active or configured TLS certificate state for the admin API.
+type TLSInfo struct {
+	Enabled     bool     `json:"enabled"`
+	Required    bool     `json:"required"`
+	Source      string   `json:"source"`
+	Subject     string   `json:"subject"`
+	DNSNames    []string `json:"dnsNames"`
+	IPAddresses []string `json:"ipAddresses"`
+	NotBefore   string   `json:"notBefore"`
+	NotAfter    string   `json:"notAfter"`
+	Fingerprint string   `json:"fingerprint"`
+	CertPath    string   `json:"certPath"`
+}
 
 // LoadOrGenerateTLSConfig loads a configured TLS certificate/key pair, or
 // generates and persists a self-signed ECDSA cert/key under cfg.ResolveDataDir()
@@ -144,4 +159,95 @@ func generateSelfSignedCert(cfg config.Config, certPath, keyPath string) (tls.Ce
 	_ = os.Chmod(keyPath, 0o600)
 
 	return tls.X509KeyPair(certPEM, keyPEM)
+}
+
+// RegenerateSelfSignedCert overwrites the managed self-signed certificate and
+// private key under cfg.ResolveDataDir() and returns the new TLS config.
+func RegenerateSelfSignedCert(cfg config.Config) (*tls.Config, error) {
+	if cfg.NoTLS {
+		return nil, errors.New("TLS is disabled in configuration")
+	}
+	if strings.TrimSpace(cfg.TLSCert) != "" || strings.TrimSpace(cfg.TLSKey) != "" {
+		return nil, errors.New("cannot regenerate certificate when custom tlsCert/tlsKey is configured")
+	}
+	dir := cfg.ResolveDataDir()
+	certPath := filepath.Join(dir, "tls.crt")
+	keyPath := filepath.Join(dir, "tls.key")
+	cert, err := generateSelfSignedCert(cfg, certPath, keyPath)
+	if err != nil {
+		return nil, err
+	}
+	return &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		MinVersion:   tls.VersionTLS12,
+	}, nil
+}
+
+// InspectTLSConfig returns certificate metadata for the active TLS config (or
+// the on-disk certificate when tc is nil and TLS is enabled).
+func InspectTLSConfig(cfg config.Config, tc *tls.Config) TLSInfo {
+	required := cfg.RequireTLS || (!config.IsLoopbackAddr(cfg.Listen) && !cfg.AllowInsecureRemote)
+	info := TLSInfo{
+		Required:    required,
+		Source:      "disabled",
+		DNSNames:    []string{},
+		IPAddresses: []string{},
+	}
+	if cfg.NoTLS {
+		return info
+	}
+	customCert := strings.TrimSpace(cfg.TLSCert)
+	if customCert != "" {
+		info.Source = "custom"
+		info.CertPath = customCert
+	} else {
+		info.Source = "auto"
+		info.CertPath = filepath.Join(cfg.ResolveDataDir(), "tls.crt")
+	}
+
+	var leaf *x509.Certificate
+	if tc != nil && len(tc.Certificates) > 0 {
+		cert := tc.Certificates[0]
+		if cert.Leaf != nil {
+			leaf = cert.Leaf
+		} else if len(cert.Certificate) > 0 {
+			if parsed, err := x509.ParseCertificate(cert.Certificate[0]); err == nil {
+				leaf = parsed
+			}
+		}
+	}
+	if leaf == nil && info.CertPath != "" {
+		if raw, err := os.ReadFile(info.CertPath); err == nil {
+			if blk, _ := pem.Decode(raw); blk != nil {
+				if parsed, err := x509.ParseCertificate(blk.Bytes); err == nil {
+					leaf = parsed
+				}
+			}
+		}
+	}
+	if leaf == nil {
+		return info
+	}
+
+	info.Enabled = true
+	info.Subject = leaf.Subject.String()
+	if len(leaf.DNSNames) > 0 {
+		info.DNSNames = append([]string(nil), leaf.DNSNames...)
+	}
+	if len(leaf.IPAddresses) > 0 {
+		ips := make([]string, 0, len(leaf.IPAddresses))
+		for _, ip := range leaf.IPAddresses {
+			ips = append(ips, ip.String())
+		}
+		info.IPAddresses = ips
+	}
+	info.NotBefore = leaf.NotBefore.UTC().Format(time.RFC3339)
+	info.NotAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
+	sum := sha256.Sum256(leaf.Raw)
+	parts := make([]string, len(sum))
+	for i, b := range sum {
+		parts[i] = fmt.Sprintf("%02X", b)
+	}
+	info.Fingerprint = strings.Join(parts, ":")
+	return info
 }
