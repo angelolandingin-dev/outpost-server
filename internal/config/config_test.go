@@ -14,8 +14,8 @@ func TestDefaultsAndSaveLoad(t *testing.T) {
 	if def.RelayTLSListen != "0.0.0.0:15122" || def.RelayListen != "0.0.0.0:15135" {
 		t.Fatalf("default relays = %q / %q", def.RelayTLSListen, def.RelayListen)
 	}
-	if def.AdminListen != DefaultAdminListen {
-		t.Fatalf("default AdminListen = %q, want %q", def.AdminListen, DefaultAdminListen)
+	if def.AdminListen != DefaultAdminListen || def.AdminTLS {
+		t.Fatalf("default AdminListen=%q AdminTLS=%v, want %q / false", def.AdminListen, def.AdminTLS, DefaultAdminListen)
 	}
 	if !def.ShouldAutoStartServer() || !def.ShouldMinimizeToTray() {
 		t.Fatalf("nil desktop bool pointers should default to true")
@@ -39,6 +39,7 @@ func TestDefaultsAndSaveLoad(t *testing.T) {
 	cfg.MinimizeToTray = &f
 	cfg.NoAdmin = true
 	cfg.AdminListen = "127.0.0.1:16000"
+	cfg.AdminTLS = true
 	if err := Save(p, cfg); err != nil {
 		t.Fatalf("Save: %v", err)
 	}
@@ -49,7 +50,7 @@ func TestDefaultsAndSaveLoad(t *testing.T) {
 	if loaded.CompanyName != "Acme" || !loaded.RequireTLS || loaded.Listen != DefaultListen {
 		t.Fatalf("loaded mismatch: %+v", loaded)
 	}
-	if loaded.AdminListen != "127.0.0.1:16000" || !loaded.NoAdmin || loaded.ShouldAutoStartServer() || loaded.ShouldMinimizeToTray() {
+	if loaded.AdminListen != "127.0.0.1:16000" || !loaded.AdminTLS || !loaded.NoAdmin || loaded.ShouldAutoStartServer() || loaded.ShouldMinimizeToTray() {
 		t.Fatalf("loaded admin/desktop mismatch: %+v", loaded)
 	}
 }

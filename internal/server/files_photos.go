@@ -100,8 +100,8 @@ func (c *Conn) handlePhotoUploadOffer(n, si *xmlstream.Node, self connSnapshot, 
 			return true
 		}
 		roomKey = strings.ToLower(bare)
-		ok, err := c.srv.st.IsActiveRoomMember(roomKey, self.user.ID)
-		if err != nil || !ok {
+		role, err := c.srv.st.RoomMemberRole(roomKey, self.user.ID)
+		if err != nil || (role != "O" && role != "A") {
 			c.replyFileIQError(n, bare, "forbidden", "auth")
 			return true
 		}
@@ -225,6 +225,9 @@ func (s *Server) receivePhotoUpload(nc net.Conn, up *pendingUpload) {
 		return
 	}
 	if up.kind == "room" {
+		if role, err := s.st.RoomMemberRole(up.roomKey, up.senderUID); err != nil || (role != "O" && role != "A") {
+			return
+		}
 		if err := writeFileAtomic(s.roomPhotoPath(up.roomKey), data); err != nil {
 			s.Log.Printf("store room photo failed room=%s: %v", up.roomKey, err)
 			return

@@ -14,9 +14,9 @@ The server keeps its own paths and uses the non-overlapping `151xx` port range (
 | Config | `%APPDATA%\outpost-server\config.json` |
 | WebView2 profile | `%APPDATA%\outpost-server\WebView2\` |
 | Data (SQLite DB, TLS cert/key, files, photos) | `%LOCALAPPDATA%\outpost-server\data\` |
-| XMPP listener | `127.0.0.1:15121` (plain + STARTTLS; auto-generates persistent ECDSA cert in `data/tls.crt` + `0600` `data/tls.key`) |
-| Web Admin console | `http://127.0.0.1:15123` (embedded HTTP UI + JSON API, authenticated by admin account) |
-| File relay listeners | `127.0.0.1:15122` (TLS) and `127.0.0.1:15135` (plain SOCKS5) |
+| XMPP listener | `0.0.0.0:15121` (plain + STARTTLS; auto-generates persistent ECDSA cert in `data/tls.crt` + `0600` `data/tls.key`) |
+| Web Admin console | `http://127.0.0.1:15123` (embedded HTTP/HTTPS UI + JSON API, authenticated by admin account) |
+| File relay listeners | `0.0.0.0:15122` (TLS) and `0.0.0.0:15135` (plain SOCKS5) |
 
 On loopback (`127.0.0.1` / `::1`), plaintext and STARTTLS are both accepted unless `-require-tls` is set. On non-loopback binds (for example `-listen :15121`), STARTTLS is required before SASL PLAIN unless `-allow-insecure-remote` is passed explicitly.
 
@@ -36,9 +36,9 @@ go run ./cmd/outpost-server serve
 go run ./cmd/outpost-server adduser -login alice -password secret -name "Alice" -group "Dev" -role A
 ```
 
-Serve flags: `-listen`, `-admin-listen`, `-no-admin`, `-relay-listen`, `-relay-tls-listen`, `-public-host`, `-no-relay`, `-data`, `-config`, `-tls-cert`, `-tls-key`, `-no-tls`, `-require-tls`, `-allow-insecure-remote`, `-max-file-bytes`, `-max-photo-bytes`.
+Serve flags: `-listen`, `-admin-listen`, `-admin-tls`, `-allow-plaintext-admin`, `-no-admin`, `-relay-listen`, `-relay-tls-listen`, `-public-host`, `-no-relay`, `-data`, `-config`, `-tls-cert`, `-tls-key`, `-no-tls`, `-require-tls`, `-allow-insecure-remote`, `-max-file-bytes`, `-max-photo-bytes`, `-service`.
 
-Other CLI commands: `listusers`, `passwd -login <id-or-name> [-password <new> | -password-stdin]`, `version`.
+Other CLI commands: `service` (Windows Service entrypoint), `listusers`, `passwd -login <id-or-name> [-password <new> | -password-stdin]`, `version`.
 
 ## Implemented features
 

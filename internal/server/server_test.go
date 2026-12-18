@@ -605,7 +605,7 @@ func TestMultiSessionEchoPreservesToAndEventSessionID(t *testing.T) {
 }
 
 func TestVCardExclusionFilterPhotoAndUnhandledIQ(t *testing.T) {
-	_, addr, _ := startTestServer(t)
+	srv, addr, _ := startTestServer(t)
 
 	alice := dialClient(t, addr)
 	alice.login("alice", "alice-pass", "om")
@@ -648,6 +648,15 @@ func TestVCardExclusionFilterPhotoAndUnhandledIQ(t *testing.T) {
 	vc2 := bob.readUntil("</iq>")
 	if !strings.Contains(vc2, "<PHOTO>aGVsbG8=</PHOTO>") {
 		t.Fatalf("vCard missing persisted PHOTO: %q", vc2)
+	}
+
+	// Oversized vCard <PHOTO> exceeding MaxPhotoBytes must be rejected with not-allowed.
+	srv.cfg.MaxPhotoBytes = 8
+	oversized := base64.StdEncoding.EncodeToString(make([]byte, 32))
+	alice.send(fmt.Sprintf(`<iq type='set' id='vc_big'><vCard xmlns='vcard-temp'><PHOTO>%s</PHOTO></vCard></iq>`, oversized))
+	bigErr := alice.readUntil("</iq>")
+	if !strings.Contains(bigErr, `id="vc_big"`) || !strings.Contains(bigErr, `type="error"`) || !strings.Contains(bigErr, "not-allowed") {
+		t.Fatalf("oversized vCard PHOTO was not rejected: %q", bigErr)
 	}
 
 	// Unhandled IQs (<si>, muc#admin, unknown) must return service-unavailable error.
@@ -737,5 +746,108 @@ func TestGracefulShutdownClosesActiveConns(t *testing.T) {
 	tc.expectClosed()
 	if err := <-serveDone; err != nil {
 		t.Fatalf("Serve returned error after Shutdown: %v", err)
+	}
+}
+
+func TestConnectionCapsGlobalAndPerIP(t *testing.T) {
+	srv, addr, _ := startTestServer(t)
+	srv.maxConns = 4
+	srv.maxConnsPerIP = 2
+
+	c1 := dialClient(t, addr)
+	c1.send(`<stream:stream to='a' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`)
+	_ = c1.readUntil("</stream:features>")
+
+	c2 := dialClient(t, addr)
+	c2.send(`<stream:stream to='a' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`)
+	_ = c2.readUntil("</stream:features>")
+
+	// 3rd connection from same loopback IP exceeds per-IP cap (2) and is closed.
+	c3 := dialClient(t, addr)
+	c3.expectClosed()
+
+	// Closing one active connection frees a per-IP slot.
+	c1.close()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		srv.mu.Lock()
+		n := len(srv.allActive)
+		srv.mu.Unlock()
+		if n == 1 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+
+	c4 := dialClient(t, addr)
+	c4.send(`<stream:stream to='a' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`)
+	_ = c4.readUntil("</stream:features>")
+
+	// Now test global cap (set to 2 while per-IP is generous).
+	srv.mu.Lock()
+	srv.maxConns = 2
+	srv.maxConnsPerIP = 10
+	srv.mu.Unlock()
+
+	c5 := dialClient(t, addr)
+	c5.expectClosed()
+}
+
+func TestPreAuthAndIdleReadDeadlines(t *testing.T) {
+	// Unauthenticated peer is disconnected after preAuthTimeout.
+	srv1, addr1, _ := startTestServer(t)
+	srv1.preAuthTimeout = 150 * time.Millisecond
+	unauthed := dialClient(t, addr1)
+	unauthed.expectClosed()
+
+	// Authenticated peer stays alive while sending traffic, then closes when idle.
+	srv2, addr2, _ := startTestServer(t)
+	srv2.preAuthTimeout = 5 * time.Second
+	srv2.idleTimeout = 200 * time.Millisecond
+	tc := dialClient(t, addr2)
+	tc.login("alice", "alice-pass", "om")
+	for i := 0; i < 3; i++ {
+		time.Sleep(80 * time.Millisecond)
+		tc.send(fmt.Sprintf(`<iq type='get' id='keep_%d'><ping xmlns='urn:xmpp:ping'/></iq>`, i))
+		_ = tc.readUntil(fmt.Sprintf(`id="keep_%d"`, i))
+		_, _ = tc.br.ReadString('>')
+	}
+	// Stop sending traffic; idle timeout closes the connection.
+	tc.expectClosed()
+}
+
+func TestXMPPAuthRateLimiter(t *testing.T) {
+	srv, addr, _ := startTestServer(t)
+	srv.authLimiter = newAuthRateLimiter(3, 2, time.Minute, 64)
+
+	badAlice := base64.StdEncoding.EncodeToString([]byte("\x00alice\x00wrong"))
+	badBob := base64.StdEncoding.EncodeToString([]byte("\x00bob\x00wrong"))
+
+	tryAuth := func(payload string) string {
+		tc := dialClient(t, addr)
+		tc.send(`<stream:stream to='a' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`)
+		_ = tc.readUntil("</stream:features>")
+		tc.send(fmt.Sprintf(`<auth xmlns='urn:ietf:params:xml:ns:xmpp-sasl' mechanism='PLAIN'>%s</auth>`, payload))
+		return tc.readUntil("</failure>")
+	}
+
+	// First 2 failures for alice -> not-authorized (hits account limit = 2).
+	for i := 0; i < 2; i++ {
+		if resp := tryAuth(badAlice); !strings.Contains(resp, "not-authorized") {
+			t.Fatalf("alice attempt %d = %q, want not-authorized", i+1, resp)
+		}
+	}
+	// 3rd attempt for alice -> temporary-auth-failure (rate-limited before PBKDF2).
+	if resp := tryAuth(badAlice); !strings.Contains(resp, "temporary-auth-failure") {
+		t.Fatalf("alice 3rd attempt = %q, want temporary-auth-failure", resp)
+	}
+
+	// 1 failure for bob pushes IP failures to 3 (hits per-IP limit = 3).
+	if resp := tryAuth(badBob); !strings.Contains(resp, "not-authorized") {
+		t.Fatalf("bob 1st attempt = %q, want not-authorized", resp)
+	}
+	// Next attempt from same IP for any user is rate-limited at IP level.
+	if resp := tryAuth(badBob); !strings.Contains(resp, "temporary-auth-failure") {
+		t.Fatalf("bob 2nd attempt (IP capped) = %q, want temporary-auth-failure", resp)
 	}
 }

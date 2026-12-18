@@ -173,20 +173,30 @@ func (c *Conn) handleAuth(n *xmlstream.Node) bool {
 		c.CloseAfterFlush()
 		return false
 	}
+	ip := peerHost(c.remoteAddr())
+	if !c.srv.authLimiter.allow(ip, "") {
+		c.srv.Log.Printf("auth rate-limited remote=%s", c.remoteAddr())
+		c.saslFailure("temporary-auth-failure", "")
+		c.CloseAfterFlush()
+		return false
+	}
 	mech := strings.ToUpper(strings.TrimSpace(n.Get("mechanism")))
 	if mech != "PLAIN" {
+		c.srv.authLimiter.recordFailure(ip, "")
 		c.saslFailure("invalid-mechanism", "")
 		c.recordAuthFailure()
 		return false
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(n.Text))
 	if err != nil {
+		c.srv.authLimiter.recordFailure(ip, "")
 		c.saslFailure("incorrect-encoding", "")
 		c.recordAuthFailure()
 		return false
 	}
 	parts := strings.Split(string(decoded), "\x00")
 	if len(parts) < 3 {
+		c.srv.authLimiter.recordFailure(ip, "")
 		c.saslFailure("not-authorized", "")
 		c.recordAuthFailure()
 		return false
@@ -198,13 +208,22 @@ func (c *Conn) handleAuth(n *xmlstream.Node) bool {
 		deviceID = strings.TrimSpace(parts[4])
 	}
 
+	if !c.srv.authLimiter.allow(ip, login) {
+		c.srv.Log.Printf("auth rate-limited user=%q remote=%s", login, c.remoteAddr())
+		c.saslFailure("temporary-auth-failure", "")
+		c.CloseAfterFlush()
+		return false
+	}
+
 	user, err := c.srv.st.VerifyPassword(login, password)
 	if err != nil {
+		c.srv.authLimiter.recordFailure(ip, login)
 		c.srv.Log.Printf("auth failed user=%q remote=%s", login, c.remoteAddr())
 		c.saslFailure("not-authorized", "")
 		c.recordAuthFailure()
 		return false
 	}
+	c.srv.authLimiter.resetAccount(login)
 
 	userCopy := *user
 	c.stateMu.Lock()
@@ -732,6 +751,22 @@ func (c *Conn) handleVCardSet(n, vc *xmlstream.Node) {
 		}
 		if v, ok := getText("PHOTO"); ok {
 			v = strings.TrimSpace(v)
+			if v != "" && c.srv.cfg.MaxPhotoBytes > 0 {
+				maxEncoded := (c.srv.cfg.MaxPhotoBytes*4)/3 + 16
+				if int64(len(v)) > maxEncoded {
+					c.replyIQError(n, "cancel", "not-allowed")
+					return
+				}
+				if decoded, err := base64.StdEncoding.DecodeString(v); err == nil {
+					if int64(len(decoded)) > c.srv.cfg.MaxPhotoBytes {
+						c.replyIQError(n, "cancel", "not-allowed")
+						return
+					}
+				} else if int64(len(v)) > c.srv.cfg.MaxPhotoBytes {
+					c.replyIQError(n, "cancel", "not-allowed")
+					return
+				}
+			}
 			u.PhotoData = v
 			if !explicitPhotoKey {
 				if v == "" {
@@ -1073,6 +1108,12 @@ func (c *Conn) handleMessage(n *xmlstream.Node) {
 	// Verify target user exists and is active before routing or receipting.
 	if targetID != self.user.ID {
 		if _, err := c.srv.st.GetActiveUserByID(targetID); err != nil {
+			return
+		}
+	}
+
+	if targetID != self.user.ID {
+		if !c.srv.authorizeMessageEvent(self, "dm", historyDMKey(self.user.ID, targetID), n) {
 			return
 		}
 	}

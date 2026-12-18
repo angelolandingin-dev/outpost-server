@@ -310,6 +310,64 @@ func (s *Store) DeleteRoom(roomKey string) error {
 	return s.SetRoomActive(roomKey, false)
 }
 
+// UnarchiveRoom reactivates a previously archived room and restores active
+// memberships for its active users. If no active owner exists after restoring,
+// created_by (or fallbackOwnerID) is ensured as an active owner so the room is
+// never left ownerless.
+func (s *Store) UnarchiveRoom(roomKey string, fallbackOwnerID int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var createdBy int64
+	err = tx.QueryRow(`SELECT created_by FROM rooms WHERE room_key = ? COLLATE NOCASE`, roomKey).Scan(&createdBy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrRoomNotFound
+	}
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format("2006-01-02 15:04:05")
+	if _, err := tx.Exec(`UPDATE rooms SET is_active = 1, updated_at = ? WHERE room_key = ? COLLATE NOCASE`, now, roomKey); err != nil {
+		return err
+	}
+	// Reactivate prior members who are still active users.
+	if _, err := tx.Exec(`UPDATE room_members SET is_active = 1
+		WHERE room_key = ? COLLATE NOCASE
+		  AND user_id IN (SELECT id FROM users WHERE is_active = 1)`, roomKey); err != nil {
+		return err
+	}
+	var ownerCount int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM room_members WHERE room_key = ? COLLATE NOCASE AND is_active = 1 AND UPPER(role) = 'O'`, roomKey).Scan(&ownerCount); err != nil {
+		return err
+	}
+	if ownerCount == 0 {
+		ownerID := int64(0)
+		for _, cand := range []int64{createdBy, fallbackOwnerID} {
+			if cand <= 0 {
+				continue
+			}
+			var active int
+			if qerr := tx.QueryRow(`SELECT is_active FROM users WHERE id = ?`, cand).Scan(&active); qerr == nil && active != 0 {
+				ownerID = cand
+				break
+			}
+		}
+		if ownerID > 0 {
+			if _, err := tx.Exec(`INSERT INTO room_members (room_key, user_id, role, notify, last_seen_at, is_active)
+				VALUES (?, ?, 'O', 1, '', 1)
+				ON CONFLICT(room_key, user_id) DO UPDATE SET role = 'O', is_active = 1`, roomKey, ownerID); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
 // SetRoomMemberNotify updates one member's notification preference.
 func (s *Store) SetRoomMemberNotify(roomKey string, userID int64, notify bool) error {
 	s.mu.Lock()

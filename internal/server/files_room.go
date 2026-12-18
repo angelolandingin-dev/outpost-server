@@ -63,6 +63,10 @@ func (s *Server) receiveRoomUpload(nc net.Conn, rt *roomTransfer) {
 		s.abortRoomTransfer(rt)
 		return
 	}
+	if !s.filesState().tryReserveRoomSpool(rt, rt.size) {
+		s.abortRoomTransfer(rt)
+		return
+	}
 	dir := s.offlineFilesDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		s.abortRoomTransfer(rt)
@@ -197,8 +201,9 @@ func (s *Server) abortRoomTransfer(rt *roomTransfer) {
 	rt.mu.Unlock()
 	removeFiles([]string{path})
 	st := s.filesState()
-	if st.roomTransferBySID(rt.sid) == rt {
-		st.deleteRoomTransfer(rt.sid)
+	st.releaseRoomSpool(rt)
+	if st.roomTransferBySID(rt.senderUID, rt.sid) == rt {
+		st.deleteRoomTransfer(rt.senderUID, rt.sid)
 	}
 	if r := s.FileRelay(); r != nil {
 		r.RemoveIncoming(rt.hash)

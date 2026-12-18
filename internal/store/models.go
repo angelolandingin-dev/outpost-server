@@ -43,6 +43,7 @@ type StoredMessage struct {
 	AckedByJSON   string
 	Votes         string
 	CreatedAt     string // UTC "2006-01-02 15:04:05"
+	ModifiedAt    string // UTC "2006-01-02 15:04:05"
 }
 
 // StarredMessage is one entry in a user's personal starred list.

@@ -49,10 +49,18 @@ const (
 )
 
 const (
-	sendQueueCap        = 256
-	defaultWriteTimeout = 10 * time.Second
-	tlsHandshakeTimeout = 15 * time.Second
-	maxAuthAttempts     = 5
+	sendQueueCap                 = 256
+	defaultWriteTimeout          = 10 * time.Second
+	tlsHandshakeTimeout          = 15 * time.Second
+	maxAuthAttempts              = 5
+	defaultMaxConns              = 2048
+	defaultMaxConnsPerIP         = 128
+	defaultPreAuthTimeout        = 30 * time.Second
+	defaultIdleTimeout           = 15 * time.Minute
+	defaultAuthRateMaxPerIP      = 20
+	defaultAuthRateMaxPerAccount = 10
+	defaultAuthRateWindow        = 5 * time.Minute
+	defaultAuthRateMaxEntries    = 4096
 )
 
 var (
@@ -61,11 +69,16 @@ var (
 )
 
 type Server struct {
-	cfg          config.Config
-	st           *store.Store
-	Log          *log.Logger
-	writeTimeout time.Duration
-	startedAt    time.Time
+	cfg            config.Config
+	st             *store.Store
+	Log            *log.Logger
+	writeTimeout   time.Duration
+	maxConns       int
+	maxConnsPerIP  int
+	preAuthTimeout time.Duration
+	idleTimeout    time.Duration
+	authLimiter    *authRateLimiter
+	startedAt      time.Time
 
 	tlsMu     sync.RWMutex
 	tlsConfig *tls.Config
@@ -81,6 +94,7 @@ type Server struct {
 	mu        sync.Mutex
 	conns     map[int64]map[*Conn]struct{}
 	allActive map[*Conn]struct{}
+	connsByIP map[string]int
 	listeners map[net.Listener]struct{}
 	closing   bool
 
@@ -88,27 +102,38 @@ type Server struct {
 }
 
 func New(cfg config.Config, st *store.Store, logger *log.Logger) *Server {
-	if logger == nil {
-		logger = log.New(io.Discard, "", 0)
-	}
-	s := &Server{
-		cfg:          cfg,
-		st:           st,
-		Log:          logger,
-		writeTimeout: defaultWriteTimeout,
-		startedAt:    time.Now().UTC(),
-		conns:        make(map[int64]map[*Conn]struct{}),
-		allActive:    make(map[*Conn]struct{}),
-		listeners:    make(map[net.Listener]struct{}),
-	}
+	var tc *tls.Config
 	if !cfg.NoTLS {
-		if tc, err := LoadOrGenerateTLSConfig(cfg); err == nil {
-			s.tlsConfig = tc
-		} else {
+		if loaded, err := LoadOrGenerateTLSConfig(cfg); err == nil {
+			tc = loaded
+		} else if logger != nil {
 			logger.Printf("warning: TLS init failed: %v", err)
 		}
 	}
-	return s
+	return newServerWithTLS(cfg, st, logger, tc)
+}
+
+func newServerWithTLS(cfg config.Config, st *store.Store, logger *log.Logger, tc *tls.Config) *Server {
+	if logger == nil {
+		logger = log.New(io.Discard, "", 0)
+	}
+	return &Server{
+		cfg:            cfg,
+		st:             st,
+		Log:            logger,
+		tlsConfig:      tc,
+		writeTimeout:   defaultWriteTimeout,
+		maxConns:       defaultMaxConns,
+		maxConnsPerIP:  defaultMaxConnsPerIP,
+		preAuthTimeout: defaultPreAuthTimeout,
+		idleTimeout:    defaultIdleTimeout,
+		authLimiter:    newAuthRateLimiter(defaultAuthRateMaxPerIP, defaultAuthRateMaxPerAccount, defaultAuthRateWindow, defaultAuthRateMaxEntries),
+		startedAt:      time.Now().UTC(),
+		conns:          make(map[int64]map[*Conn]struct{}),
+		allActive:      make(map[*Conn]struct{}),
+		connsByIP:      make(map[string]int),
+		listeners:      make(map[net.Listener]struct{}),
+	}
 }
 
 func (s *Server) Config() config.Config { return s.cfg }
@@ -120,6 +145,9 @@ func (s *Server) SetTLSConfig(tc *tls.Config) {
 	s.tlsMu.Lock()
 	s.tlsConfig = tc
 	s.tlsMu.Unlock()
+	if r := s.FileRelay(); r != nil {
+		r.SetTLSConfig(tc)
+	}
 }
 
 func (s *Server) getTLSConfig() *tls.Config {
@@ -229,6 +257,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if r := s.FileRelay(); r != nil {
 		r.Close()
 	}
+	s.cleanupFilesState()
 	for _, c := range active {
 		c.Close()
 	}
@@ -253,13 +282,44 @@ func (s *Server) HandleConn(nc net.Conn) {
 	s.handleConn(nc)
 }
 
+func peerHost(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return ""
+	}
+	if host, _, err := net.SplitHostPort(addr); err == nil && host != "" {
+		return host
+	}
+	return addr
+}
+
 func (s *Server) handleConn(nc net.Conn) {
-	sendCh := make(chan string, sendQueueCap)
-	writeDone := make(chan struct{})
 	peerAddr := ""
 	if nc != nil && nc.RemoteAddr() != nil {
 		peerAddr = nc.RemoteAddr().String()
 	}
+	peerIP := peerHost(peerAddr)
+
+	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		_ = nc.Close()
+		return
+	}
+	if s.maxConns > 0 && len(s.allActive) >= s.maxConns {
+		s.mu.Unlock()
+		s.Log.Printf("warning: rejecting connection from %s: global max connections (%d) reached", peerAddr, s.maxConns)
+		_ = nc.Close()
+		return
+	}
+	if peerIP != "" && s.maxConnsPerIP > 0 && s.connsByIP[peerIP] >= s.maxConnsPerIP {
+		s.mu.Unlock()
+		s.Log.Printf("warning: rejecting connection from %s: per-IP max connections (%d) reached", peerAddr, s.maxConnsPerIP)
+		_ = nc.Close()
+		return
+	}
+	sendCh := make(chan string, sendQueueCap)
+	writeDone := make(chan struct{})
 	c := &Conn{
 		srv:         s,
 		nc:          nc,
@@ -270,18 +330,13 @@ func (s *Server) handleConn(nc net.Conn) {
 		streamID:    randomHex(4),
 		connectedAt: time.Now().UTC(),
 		peerAddr:    peerAddr,
+		peerIP:      peerIP,
 		joinedRooms: make(map[string]string),
 	}
-
-	s.mu.Lock()
-	if s.closing {
-		s.mu.Unlock()
-		close(sendCh)
-		close(writeDone)
-		_ = nc.Close()
-		return
-	}
 	s.allActive[c] = struct{}{}
+	if peerIP != "" {
+		s.connsByIP[peerIP]++
+	}
 	s.mu.Unlock()
 
 	go c.writeLoop(nc, sendCh, writeDone)
@@ -308,6 +363,7 @@ type Conn struct {
 	nc            net.Conn
 	connectedAt   time.Time
 	peerAddr      string
+	peerIP        string
 	sendCh        chan string
 	sendClosed    bool
 	writeDone     chan struct{}
@@ -496,7 +552,20 @@ func (c *Conn) writeNode(n *xmlstream.Node) error {
 
 func (c *Conn) readLoop() {
 	r := xmlstream.NewReader(c.br)
+	preAuthDeadline := time.Now().Add(c.srv.preAuthTimeout)
 	for {
+		c.stateMu.Lock()
+		authed := c.authenticated
+		nc := c.nc
+		c.stateMu.Unlock()
+		if nc != nil {
+			if !authed && c.srv.preAuthTimeout > 0 {
+				_ = nc.SetReadDeadline(preAuthDeadline)
+			} else if authed && c.srv.idleTimeout > 0 {
+				_ = nc.SetReadDeadline(time.Now().Add(c.srv.idleTimeout))
+			}
+		}
+
 		tok, err := r.Next()
 		if err != nil {
 			return
@@ -608,6 +677,13 @@ func (c *Conn) cleanup() {
 
 	c.srv.mu.Lock()
 	delete(c.srv.allActive, c)
+	if c.peerIP != "" {
+		if n := c.srv.connsByIP[c.peerIP] - 1; n <= 0 {
+			delete(c.srv.connsByIP, c.peerIP)
+		} else {
+			c.srv.connsByIP[c.peerIP] = n
+		}
+	}
 	c.srv.mu.Unlock()
 
 	if snap.bound && snap.hasUser && snap.user.ID > 0 {
@@ -656,4 +732,146 @@ func (c *Conn) String() string {
 		return snap.fullJID
 	}
 	return fmt.Sprintf("conn(%s)", c.sessionID)
+}
+
+type authRateLimiter struct {
+	mu          sync.Mutex
+	maxPerIP    int
+	maxPerAcct  int
+	window      time.Duration
+	maxEntries  int
+	lastPrune   time.Time
+	ipFails     map[string][]time.Time
+	acctFails   map[string][]time.Time
+}
+
+func newAuthRateLimiter(maxPerIP, maxPerAcct int, window time.Duration, maxEntries int) *authRateLimiter {
+	return &authRateLimiter{
+		maxPerIP:   maxPerIP,
+		maxPerAcct: maxPerAcct,
+		window:     window,
+		maxEntries: maxEntries,
+		ipFails:    make(map[string][]time.Time),
+		acctFails:  make(map[string][]time.Time),
+	}
+}
+
+func normalizeAuthAccount(login string) string {
+	return strings.ToLower(strings.TrimSpace(login))
+}
+
+func (l *authRateLimiter) pruneKeyLocked(m map[string][]time.Time, key string, cutoff time.Time) []time.Time {
+	list := m[key]
+	if len(list) == 0 {
+		return nil
+	}
+	kept := list[:0]
+	for _, ts := range list {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) == 0 {
+		delete(m, key)
+		return nil
+	}
+	m[key] = kept
+	return kept
+}
+
+func (l *authRateLimiter) pruneMapLocked(m map[string][]time.Time, cutoff time.Time) {
+	for k, list := range m {
+		kept := list[:0]
+		for _, ts := range list {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(m, k)
+		} else {
+			m[k] = kept
+		}
+	}
+}
+
+func (l *authRateLimiter) appendBoundedLocked(m map[string][]time.Time, key string, now, cutoff time.Time, capPerKey int) {
+	if key == "" || capPerKey <= 0 {
+		return
+	}
+	kept := l.pruneKeyLocked(m, key, cutoff)
+	if _, exists := m[key]; !exists && l.maxEntries > 0 && len(m) >= l.maxEntries {
+		l.pruneMapLocked(m, cutoff)
+		if len(m) >= l.maxEntries {
+			var victim string
+			var oldest time.Time
+			for k, list := range m {
+				latest := list[len(list)-1]
+				if victim == "" || latest.Before(oldest) {
+					victim = k
+					oldest = latest
+				}
+			}
+			if victim != "" {
+				delete(m, victim)
+			}
+		}
+	}
+	if len(kept) >= capPerKey {
+		kept = kept[len(kept)-capPerKey+1:]
+	}
+	m[key] = append(kept, now)
+}
+
+func (l *authRateLimiter) maybePruneAllLocked(now, cutoff time.Time) {
+	if l.window > 0 && (len(l.ipFails) > 0 || len(l.acctFails) > 0) && now.Sub(l.lastPrune) >= l.window {
+		l.pruneMapLocked(l.ipFails, cutoff)
+		l.pruneMapLocked(l.acctFails, cutoff)
+		l.lastPrune = now
+	}
+}
+
+func (l *authRateLimiter) allow(ip, login string) bool {
+	if l == nil {
+		return true
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	l.maybePruneAllLocked(now, cutoff)
+	if ip != "" && l.maxPerIP > 0 && len(l.pruneKeyLocked(l.ipFails, ip, cutoff)) >= l.maxPerIP {
+		return false
+	}
+	acct := normalizeAuthAccount(login)
+	if acct != "" && l.maxPerAcct > 0 && len(l.pruneKeyLocked(l.acctFails, acct, cutoff)) >= l.maxPerAcct {
+		return false
+	}
+	return true
+}
+
+func (l *authRateLimiter) recordFailure(ip, login string) {
+	if l == nil {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := time.Now()
+	cutoff := now.Add(-l.window)
+	l.maybePruneAllLocked(now, cutoff)
+	l.appendBoundedLocked(l.ipFails, ip, now, cutoff, l.maxPerIP)
+	l.appendBoundedLocked(l.acctFails, normalizeAuthAccount(login), now, cutoff, l.maxPerAcct)
+}
+
+func (l *authRateLimiter) resetAccount(login string) {
+	if l == nil {
+		return
+	}
+	acct := normalizeAuthAccount(login)
+	if acct == "" {
+		return
+	}
+	l.mu.Lock()
+	delete(l.acctFails, acct)
+	l.mu.Unlock()
 }

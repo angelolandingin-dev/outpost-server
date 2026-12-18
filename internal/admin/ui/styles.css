@@ -263,9 +263,14 @@ p {
   transition: background-color 150ms ease, color 150ms ease;
 }
 
-.icon-btn:hover {
+.icon-btn:hover:not(:disabled) {
   background: var(--bg-hover);
   color: var(--text-1);
+}
+
+.icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 /* Inputs & Forms */
@@ -325,6 +330,70 @@ textarea:focus {
   font-size: 0.75rem;
   font-weight: 500;
   color: var(--text-2);
+}
+
+.password-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.password-field input {
+  padding-right: 40px;
+}
+
+.pw-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 26px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.72rem;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.pw-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pw-row .password-field {
+  flex: 1;
+  min-width: 0;
+}
+
+.field-invalid {
+  border-color: var(--danger) !important;
+}
+
+.pw-toggle:hover {
+  background: var(--bg-hover);
+  color: var(--text-1);
+}
+
+.field-hint {
+  font-size: 0.72rem;
+  color: var(--text-3);
+}
+
+.field-error {
+  color: var(--danger) !important;
+}
+
+.field-ok {
+  color: var(--ok) !important;
 }
 
 .field-row {
@@ -465,6 +534,19 @@ textarea:focus {
   gap: 8px;
 }
 
+.server-power-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sidebar-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+  z-index: 42;
+}
+
 .server-status-pill {
   display: inline-flex;
   align-items: center;
@@ -600,6 +682,12 @@ textarea:focus {
   color: var(--text-1);
 }
 
+.banner-danger {
+  background: var(--danger-soft);
+  color: var(--text-1);
+  border-bottom-color: rgba(239, 68, 68, 0.25);
+}
+
 .content {
   flex: 1;
   overflow-y: auto;
@@ -694,7 +782,7 @@ textarea:focus {
 }
 
 .stat-rail-compact {
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(5, minmax(0, 1fr));
 }
 
 .stat-cell {
@@ -803,6 +891,79 @@ textarea:focus {
   color: var(--danger);
 }
 
+.log-line.audit .log-msg {
+  color: var(--info);
+}
+
+.log-level {
+  flex-shrink: 0;
+  min-width: 44px;
+  font-size: 0.6875rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  color: var(--text-3);
+}
+
+.log-line.warn .log-level {
+  color: var(--warn);
+}
+
+.log-line.error .log-level {
+  color: var(--danger);
+}
+
+.log-line.audit .log-level {
+  color: var(--info);
+}
+
+.pill-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 8px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+}
+
+.filter-pill {
+  height: 26px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.filter-pill:hover {
+  color: var(--text-1);
+  background: var(--bg-hover);
+}
+
+.filter-pill.active {
+  background: var(--accent-soft);
+  color: var(--accent-hover);
+}
+
+.logs-count {
+  margin-left: auto;
+  font-size: 0.75rem;
+}
+
+.panel-logs {
+  min-height: 360px;
+}
+
+.log-box-full {
+  max-height: calc(100vh - 230px);
+  min-height: 360px;
+}
+
 /* Toolbars & Tables */
 .toolbar {
   display: flex;
@@ -877,6 +1038,19 @@ textarea:focus {
 
 .data-table tbody tr.clickable:hover {
   background: var(--bg-hover);
+}
+
+.data-table tbody tr.clickable:focus-visible {
+  outline: 2px solid var(--accent-ring);
+  outline-offset: -2px;
+  background: var(--bg-hover);
+}
+
+.room-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 240px;
 }
 
 .col-right {
@@ -1080,6 +1254,16 @@ textarea:focus {
   color: var(--danger);
 }
 
+.alert-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.alert-info {
+  background: var(--info-soft);
+  color: var(--info);
+}
+
 /* Slide-over Drawer */
 .drawer-backdrop {
   position: fixed;
@@ -1181,6 +1365,61 @@ textarea:focus {
 
 .add-member-row select {
   flex: 1;
+}
+
+.member-picker-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.member-role-badge {
+  flex-shrink: 0;
+}
+
+/* Confirmation Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: var(--backdrop);
+  z-index: 55;
+}
+
+.modal {
+  position: fixed;
+  inset: 0;
+  z-index: 56;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  pointer-events: none;
+}
+
+.modal-card {
+  pointer-events: auto;
+  width: 100%;
+  max-width: 420px;
+  padding: 20px 22px;
+  border-radius: 10px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-toast);
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.modal-card p {
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+.modal-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding-top: 6px;
 }
 
 .danger-zone {

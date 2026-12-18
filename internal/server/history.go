@@ -26,10 +26,13 @@ import (
 // Messenger stanzas where Phoenix has a parser.
 
 const (
+	nsMessageCorrect          = "urn:xmpp:message-correct:0"
 	historyUTCLayout          = "2006-01-02 15:04:05"
 	historyBacklogPageSize    = 1000
 	historyMaxReceiptEntries  = 1000
+	historyMaxDMDisplayedIDs  = 200
 	historyMaxSettingsPerAdd  = 256
+	historyMaxVotesBytes      = 4096
 	historyStreamQueueTimeout = 2 * time.Second
 )
 
@@ -251,14 +254,11 @@ func historyMatched(sent int) string {
 	return "0"
 }
 
-func historyOwnerForReceipt(convoType string, row *store.StoredMessage, recipientID int64) int64 {
-	if row != nil {
-		return row.SenderID
+func historyOwnerForReceipt(row *store.StoredMessage) int64 {
+	if row == nil {
+		return 0
 	}
-	if convoType == "dm" {
-		return recipientID
-	}
-	return 0
+	return row.SenderID
 }
 
 // recordDirectMessage persists a direct (1:1) message event: normal chat
@@ -356,6 +356,101 @@ func (s *Server) recordRoomMessage(self connSnapshot, n *xmlstream.Node, roomKey
 	return nil
 }
 
+func replaceTargetID(n *xmlstream.Node) (string, bool) {
+	if n == nil {
+		return "", false
+	}
+	rep := n.Child("replace")
+	if rep == nil {
+		return "", false
+	}
+	origID := strings.TrimSpace(rep.Get("id"))
+	if origID == "" {
+		origID = strings.TrimSpace(rep.Text)
+	}
+	return origID, true
+}
+
+func (s *Server) authorizeReplace(self connSnapshot, convoType, convoKey string, n *xmlstream.Node) bool {
+	origID, isReplace := replaceTargetID(n)
+	if !isReplace {
+		return true
+	}
+	if origID == "" || s.st == nil || !self.hasUser || self.user.ID <= 0 {
+		return false
+	}
+	row, err := s.st.FindMessage(convoType, convoKey, origID)
+	if err != nil || row == nil {
+		return false
+	}
+	return s.canModerateMessage(self, convoType, convoKey, row)
+}
+
+func (s *Server) canVoteOnMessage(self connSnapshot, convoType, convoKey string, row *store.StoredMessage) bool {
+	if row == nil || row.IsDeleted || self.user.ID <= 0 {
+		return false
+	}
+	if convoType == "dm" {
+		if row.SenderID == self.user.ID || row.RecipientID == self.user.ID {
+			return true
+		}
+		if a, b, ok := historyParseDMKey(convoKey); ok {
+			return self.user.ID == a || self.user.ID == b
+		}
+		return false
+	}
+	if convoType == "room" && s.st != nil {
+		ok, err := s.st.IsRoomMember(convoKey, self.user.ID)
+		return err == nil && ok
+	}
+	return false
+}
+
+// authorizeMessageEvent checks ownership/membership permissions for <replace>,
+// <acknowledge/>, and <voted/> stanzas before they are persisted, relayed live,
+// or queued offline.
+func (s *Server) authorizeMessageEvent(self connSnapshot, convoType, convoKey string, n *xmlstream.Node) bool {
+	if n == nil {
+		return true
+	}
+	if n.Child("replace") != nil {
+		if !s.authorizeReplace(self, convoType, convoKey, n) {
+			return false
+		}
+	}
+	xEv := findXEvent(n)
+	if xEv == nil {
+		return true
+	}
+	if xEv.Child("acknowledge") != nil {
+		id := historyXEventID(xEv)
+		if id == "" || s.st == nil || !self.hasUser || self.user.ID <= 0 {
+			return false
+		}
+		row, err := s.st.FindMessage(convoType, convoKey, id)
+		if err != nil || row == nil || row.IsDeleted {
+			return false
+		}
+		if !s.canModerateMessage(self, convoType, convoKey, row) {
+			return false
+		}
+	}
+	if xEv.Child("voted") != nil {
+		id := historyXEventID(xEv)
+		if id == "" || s.st == nil || !self.hasUser || self.user.ID <= 0 {
+			return false
+		}
+		row, err := s.st.FindMessage(convoType, convoKey, id)
+		if err != nil || row == nil || row.IsDeleted {
+			return false
+		}
+		if !s.canVoteOnMessage(self, convoType, convoKey, row) {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) canModerateMessage(self connSnapshot, convoType, convoKey string, row *store.StoredMessage) bool {
 	if row == nil || self.user.ID <= 0 {
 		return false
@@ -425,7 +520,10 @@ func (s *Server) recordMessageEvent(self connSnapshot, n *xmlstream.Node, convoT
 		}
 		if xEv.Child("acknowledge") != nil {
 			if id := historyXEventID(xEv); id != "" {
-				_, _ = st.SetMessageAckRequired(convoType, convoKey, id)
+				row, err := st.FindMessage(convoType, convoKey, id)
+				if err == nil && row != nil && !row.IsDeleted && s.canModerateMessage(self, convoType, convoKey, row) {
+					_, _ = st.SetMessageAckRequired(convoType, convoKey, id)
+				}
 			}
 		}
 		roomKeyForReceipt := ""
@@ -449,45 +547,62 @@ func (s *Server) recordMessageEvent(self connSnapshot, n *xmlstream.Node, convoT
 		if xEv.Child("acknowledged") != nil {
 			if id := historyXEventID(xEv); id != "" {
 				row, _ := st.FindMessage(convoType, convoKey, id)
-				_, _ = st.AddMessageAck(convoType, convoKey, id, uid, display)
-				owner := historyOwnerForReceipt(convoType, row, recipientID)
-				rmtype := "A"
-				if convoType == "room" {
-					rmtype = "GA"
-				}
-				if r := receiptFor(owner, id, rmtype); r != nil {
-					_ = st.UpsertReadReceipt(*r)
+				if owner := historyOwnerForReceipt(row); owner > 0 {
+					_, _ = st.AddMessageAck(convoType, convoKey, id, uid, display)
+					rmtype := "A"
+					if convoType == "room" {
+						rmtype = "GA"
+					}
+					if r := receiptFor(owner, id, rmtype); r != nil {
+						_ = st.UpsertReadReceipt(*r)
+					}
 				}
 			}
 		}
 		if xEv.Child("displayed") != nil && convoType != "room" {
 			if idText := historyXEventID(xEv); idText != "" {
-				for _, rawID := range strings.Split(idText, ",") {
+				seen := make(map[string]struct{}, 4)
+				for rest := idText; rest != ""; {
+					rawID, after, found := strings.Cut(rest, ",")
 					id := strings.TrimSpace(rawID)
-					if id == "" {
-						continue
+					if id != "" {
+						if _, dup := seen[id]; !dup {
+							if len(seen) >= historyMaxDMDisplayedIDs {
+								break
+							}
+							seen[id] = struct{}{}
+							row, _ := st.FindMessage(convoType, convoKey, id)
+							if owner := historyOwnerForReceipt(row); owner > 0 {
+								if r := receiptFor(owner, id, "R"); r != nil {
+									_ = st.UpsertReadReceipt(*r)
+								}
+							}
+						}
 					}
-					row, _ := st.FindMessage(convoType, convoKey, id)
-					owner := historyOwnerForReceipt(convoType, row, recipientID)
-					if r := receiptFor(owner, id, "R"); r != nil {
-						_ = st.UpsertReadReceipt(*r)
+					if !found {
+						break
 					}
+					rest = after
 				}
 			}
 		}
 		if xEv.Child("delivered") != nil || xEv.Child("serverdelivered") != nil {
 			if id := historyXEventID(xEv); id != "" {
 				row, _ := st.FindMessage(convoType, convoKey, id)
-				owner := historyOwnerForReceipt(convoType, row, recipientID)
-				if r := receiptFor(owner, id, "DL"); r != nil {
-					_ = st.UpsertReadReceipt(*r)
+				if owner := historyOwnerForReceipt(row); owner > 0 {
+					if r := receiptFor(owner, id, "DL"); r != nil {
+						_ = st.UpsertReadReceipt(*r)
+					}
 				}
 			}
 		}
 		if xEv.Child("voted") != nil {
 			if id := historyXEventID(xEv); id != "" {
-				if vm := strings.TrimSpace(n.Get("vm")); vm != "" {
-					_, _ = st.SetMessageVotes(convoType, convoKey, id, vm)
+				if vm := strings.TrimSpace(n.Get("vm")); vm != "" && len(vm) <= historyMaxVotesBytes {
+					row, err := st.FindMessage(convoType, convoKey, id)
+					if err == nil && row != nil && !row.IsDeleted && s.canVoteOnMessage(self, convoType, convoKey, row) {
+						_, _ = st.SetMessageVotes(convoType, convoKey, id, vm)
+					}
 				}
 			}
 		}
@@ -719,8 +834,10 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 	}
 
 	cutoff := ""
+	hasTDT := false
 	if norm, ok := historyParseUTC(n.Get("tdt")); ok {
 		cutoff = norm
+		hasTDT = true
 	}
 	if cutoff == "" {
 		days := 3
@@ -737,9 +854,25 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 		}
 		cutoff = time.Now().UTC().AddDate(0, 0, -days).Format(historyUTCLayout)
 	}
-	rows, err := st.ListMessagesForUserSince(self.user.ID, cutoff, historyBacklogPageSize)
+	var afterID int64
+	if rawAfter := strings.TrimSpace(n.Get("after_id")); rawAfter != "" {
+		if parsed, perr := strconv.ParseInt(rawAfter, 10, 64); perr == nil && parsed > 0 {
+			afterID = parsed
+		}
+	}
+	pageSize := historyBacklogPageSize
+	if rawLimit := strings.TrimSpace(n.Get("limit")); rawLimit != "" {
+		if parsed, perr := strconv.Atoi(rawLimit); perr == nil && parsed > 0 {
+			if parsed < pageSize {
+				pageSize = parsed
+			}
+		}
+	}
+	includeDeleted := hasTDT || fileTruthy(n.Get("include_deleted")) || fileTruthy(n.Get("sync_edits"))
+	rows, hasMore, err := st.ListMessagesForUserPage(self.user.ID, cutoff, afterID, includeDeleted, pageSize)
 	sent := 0
 	lastID := ""
+	var lastRowID int64
 	if err == nil {
 		var outgoingRoomIDs []string
 		for i := range rows {
@@ -771,7 +904,10 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 		}
 		for i := range rows {
 			row := &rows[i]
-			if strings.TrimSpace(row.MsgID) == "" || row.IsDeleted {
+			if strings.TrimSpace(row.MsgID) == "" {
+				continue
+			}
+			if row.IsDeleted && !includeDeleted {
 				continue
 			}
 			var msg *xmlstream.Node
@@ -800,7 +936,7 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 				if roomName != "" {
 					msg.Set("rname", roomName)
 				}
-				if row.SenderID == self.user.ID {
+				if row.SenderID == self.user.ID && !row.IsDeleted {
 					if readers := readersByMsg[row.MsgID]; len(readers) > 0 {
 						msg.Set("readusers", strings.Join(readers, ", "))
 					}
@@ -830,23 +966,29 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 			if row.ReplyTo != "" {
 				msg.Set("rid", row.ReplyTo)
 			}
-			if row.AckRequired {
+			if row.AckRequired && !row.IsDeleted {
 				msg.Set("ack", "1")
 			}
-			if row.IsFile {
+			if row.IsFile && !row.IsDeleted {
 				msg.Set("file", "1")
 			}
-			if strings.TrimSpace(row.Votes) != "" {
+			if strings.TrimSpace(row.Votes) != "" && !row.IsDeleted {
 				msg.Set("vm", row.Votes)
 			}
 			b := xmlstream.New("body")
-			b.Text = row.Body
+			if !row.IsDeleted {
+				b.Text = row.Body
+			}
 			msg.AddChild(b)
+			if row.IsEdited || row.IsDeleted {
+				msg.AddChild(xmlstream.NewNS("replace", nsMessageCorrect, "id", row.MsgID))
+			}
 			if err := writeHistoryNode(c, msg); err != nil {
 				break
 			}
 			sent++
 			lastID = row.MsgID
+			lastRowID = row.ID
 		}
 	}
 	marker := xmlstream.New("message",
@@ -862,6 +1004,12 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 	)
 	if lastID != "" {
 		marker.Set("lastmsgid", lastID)
+	}
+	if lastRowID > 0 {
+		marker.Set("next_after_id", strconv.FormatInt(lastRowID, 10))
+	}
+	if hasMore {
+		marker.Set("has_more", "1")
 	}
 	_ = writeHistoryNode(c, marker)
 }
@@ -1130,38 +1278,70 @@ type historyReceiptView struct {
 }
 
 func historyBuildReceiptViews(st *store.Store, self connSnapshot, receipts []store.ReadReceipt) []historyReceiptView {
-	msgCache := map[string]*store.StoredMessage{}
-	nameCache := map[int64]string{}
+	msgIDs := make([]string, 0, len(receipts))
+	actorUIDs := make([]int64, 0, len(receipts))
+	for _, r := range receipts {
+		if id := strings.TrimSpace(r.MsgID); id != "" {
+			msgIDs = append(msgIDs, id)
+		}
+		if r.ActorUID > 0 && r.ActorUID != self.user.ID && strings.TrimSpace(r.ActorName) == "" {
+			actorUIDs = append(actorUIDs, r.ActorUID)
+		}
+	}
+	msgsByID, _ := st.FindMessagesForUserBatch(self.user.ID, msgIDs)
+	// Also collect any fallback ack actor UIDs from stored messages so display
+	// names are resolved in one batched query instead of N+1 queries.
+	for _, list := range msgsByID {
+		for _, m := range list {
+			if uid, name := historyAckActors(m); uid > 0 && uid != self.user.ID && strings.TrimSpace(name) == "" {
+				actorUIDs = append(actorUIDs, uid)
+			}
+		}
+	}
+	usersByID, _ := st.GetUsersByIDs(actorUIDs)
+
 	lookupName := func(uid int64) string {
 		if uid <= 0 {
 			return ""
 		}
-		if name, ok := nameCache[uid]; ok {
-			return name
-		}
-		name := ""
 		if uid == self.user.ID {
-			name = historyDisplayName(self.user)
-		} else if u, err := st.GetUserByID(uid); err == nil && u != nil {
-			name = historyDisplayName(*u)
+			return historyDisplayName(self.user)
 		}
-		nameCache[uid] = name
-		return name
+		if u, ok := usersByID[uid]; ok {
+			return historyDisplayName(u)
+		}
+		return ""
 	}
-	lookupMsg := func(msgID string) *store.StoredMessage {
-		if m, ok := msgCache[msgID]; ok {
-			return m
+	lookupMsg := func(r store.ReadReceipt) *store.StoredMessage {
+		candidates := msgsByID[r.MsgID]
+		if len(candidates) == 0 {
+			return nil
 		}
-		m, _ := st.FindMessageAnyConvo(msgID)
-		msgCache[msgID] = m
-		return m
+		rk := strings.ToLower(strings.TrimSpace(r.RoomKey))
+		if rk != "" {
+			for _, m := range candidates {
+				if m.ConvoType == "room" && strings.EqualFold(m.ConvoKey, rk) {
+					return m
+				}
+			}
+			return nil
+		}
+		if r.ActorUID > 0 && r.ActorUID != self.user.ID {
+			dmKey := historyDMKey(self.user.ID, r.ActorUID)
+			for _, m := range candidates {
+				if m.ConvoType == "dm" && m.ConvoKey == dmKey {
+					return m
+				}
+			}
+		}
+		return candidates[0]
 	}
 	views := make([]historyReceiptView, 0, len(receipts))
 	for _, r := range receipts {
 		if strings.TrimSpace(r.MsgID) == "" || strings.TrimSpace(r.RMType) == "" {
 			continue
 		}
-		msg := lookupMsg(r.MsgID)
+		msg := lookupMsg(r)
 		v := historyReceiptView{receipt: r, msg: msg}
 		if msg != nil {
 			v.isRoom = msg.ConvoType == "room"
@@ -1314,29 +1494,84 @@ func historyDMEntries74(views []historyReceiptView, rmtype string, selfID int64)
 
 // handleReadSyncCommand serves cmd="74" and cmd="89" read-state/ack pulls from
 // persisted read_receipts owned by the authenticated user. Rows are filtered
-// to updated_at > dt (when dt is a valid UTC timestamp) or returned in full.
-// Every reply sets matched="1".
+// to updated_at > dt (when dt is a valid UTC timestamp) or returned in full,
+// and filtered by DM vs room and rmtype BEFORE applying the 1000-row slice
+// limit so one receipt type cannot starve another. Every reply sets matched="1".
 func (c *Conn) handleReadSyncCommand(n *xmlstream.Node, self connSnapshot, cmd string) {
 	st := c.srv.st
 	if st == nil {
 		return
 	}
 	since := historyNormalizeSince(n.Get("dt"))
-	receipts, err := st.ListReadReceiptsSince(self.user.ID, since)
-	if err != nil {
-		receipts = nil
+
+	var (
+		wantRoom      bool
+		filterRMType  string
+		typ           string
+		fallbackGroup string
+		reqChatroom   = strings.TrimSpace(n.Get("chatroom")) == "1"
+		rmtype        = strings.ToUpper(strings.TrimSpace(n.Get("rmtype")))
+	)
+	switch cmd {
+	case "89":
+		mid := strings.TrimSpace(n.Get("mid"))
+		midFields := strings.Split(mid, "|")
+		if len(midFields) > 0 {
+			typ = strings.ToUpper(strings.TrimSpace(midFields[0]))
+		}
+		if len(midFields) > 3 {
+			fallbackGroup = strings.TrimSpace(midFields[3])
+		}
+		wantRoom = typ == "GA" || reqChatroom
+	case "74":
+		if reqChatroom || rmtype == "GA" {
+			wantRoom = true
+		} else {
+			filterRMType = rmtype
+			if filterRMType == "" {
+				filterRMType = "S"
+			}
+		}
+	default:
+		return
 	}
-	if readers, rerr := st.ListRoomReadersSince(self.user.ID, since); rerr == nil {
-		for _, rr := range readers {
-			receipts = append(receipts, store.ReadReceipt{
-				UserID:    rr.OwnerUID,
-				MsgID:     rr.MsgID,
-				RMType:    "R",
-				RoomKey:   rr.RoomKey,
-				ActorUID:  rr.ReaderUID,
-				ActorName: rr.ReaderName,
-				UpdatedAt: rr.SeenAt,
-			})
+
+	rawReceipts, err := st.ListReadReceiptsSince(self.user.ID, since)
+	if err != nil {
+		rawReceipts = nil
+	}
+	receipts := make([]store.ReadReceipt, 0, len(rawReceipts))
+	for _, r := range rawReceipts {
+		rk := strings.TrimSpace(r.RoomKey)
+		code := strings.ToUpper(strings.TrimSpace(r.RMType))
+		if wantRoom {
+			if code == "SR" {
+				continue
+			}
+			receipts = append(receipts, r)
+		} else {
+			if rk != "" || code == "GA" {
+				continue
+			}
+			if filterRMType != "" && code != filterRMType {
+				continue
+			}
+			receipts = append(receipts, r)
+		}
+	}
+	if wantRoom {
+		if readers, rerr := st.ListRoomReadersSince(self.user.ID, since); rerr == nil {
+			for _, rr := range readers {
+				receipts = append(receipts, store.ReadReceipt{
+					UserID:    rr.OwnerUID,
+					MsgID:     rr.MsgID,
+					RMType:    "R",
+					RoomKey:   rr.RoomKey,
+					ActorUID:  rr.ReaderUID,
+					ActorName: rr.ReaderName,
+					UpdatedAt: rr.SeenAt,
+				})
+			}
 		}
 	}
 	sort.Slice(receipts, func(i, j int) bool {
@@ -1351,24 +1586,25 @@ func (c *Conn) handleReadSyncCommand(n *xmlstream.Node, self connSnapshot, cmd s
 		}
 		return receipts[i].ActorUID < receipts[j].ActorUID
 	})
-	if len(receipts) > historyMaxReceiptEntries {
-		receipts = receipts[:historyMaxReceiptEntries]
+
+	allViews := historyBuildReceiptViews(st, self, receipts)
+	views := make([]historyReceiptView, 0, min(len(allViews), historyMaxReceiptEntries))
+	for _, v := range allViews {
+		if wantRoom && !v.isRoom {
+			continue
+		}
+		if !wantRoom && v.isRoom {
+			continue
+		}
+		views = append(views, v)
+		if len(views) >= historyMaxReceiptEntries {
+			break
+		}
 	}
-	views := historyBuildReceiptViews(st, self, receipts)
+
 	switch cmd {
 	case "89":
-		mid := strings.TrimSpace(n.Get("mid"))
-		midFields := strings.Split(mid, "|")
-		typ := ""
-		if len(midFields) > 0 {
-			typ = strings.ToUpper(strings.TrimSpace(midFields[0]))
-		}
-		fallbackGroup := ""
-		if len(midFields) > 3 {
-			fallbackGroup = strings.TrimSpace(midFields[3])
-		}
-		reqChatroom := strings.TrimSpace(n.Get("chatroom")) == "1"
-		if typ == "GA" || reqChatroom {
+		if wantRoom {
 			body, lastID := historyRoomEntries(views, fallbackGroup)
 			reply := xmlstream.New("message",
 				"type", "custom",
@@ -1409,8 +1645,6 @@ func (c *Conn) handleReadSyncCommand(n *xmlstream.Node, self connSnapshot, cmd s
 		reply.AddChild(b)
 		_ = c.writeNode(reply)
 	case "74":
-		rmtype := strings.ToUpper(strings.TrimSpace(n.Get("rmtype")))
-		reqChatroom := strings.TrimSpace(n.Get("chatroom")) == "1"
 		if reqChatroom {
 			repType := rmtype
 			if repType == "" {

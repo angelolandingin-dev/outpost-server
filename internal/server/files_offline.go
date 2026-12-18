@@ -107,9 +107,15 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 	if s.cfg.MaxFileBytes > 0 && cp.size > s.cfg.MaxFileBytes {
 		return
 	}
-	if !s.offlineQuotaAllows(cp.targetUID, cp.size) {
+	if !s.reserveOfflineUpload(cp.targetUID, cp.size) {
 		return
 	}
+	released := false
+	defer func() {
+		if !released {
+			s.releaseOfflineUpload(cp.targetUID, cp.size)
+		}
+	}()
 	dir := s.offlineFilesDir()
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return
@@ -167,11 +173,6 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 	// immediately can still accept it.
 	s.filesState().addOffer(off)
 	s.offlineMu.Lock()
-	if !s.offlineQuotaAllows(cp.targetUID, cp.size) {
-		s.offlineMu.Unlock()
-		s.filesState().deleteOffer(offerID)
-		return
-	}
 	qerr := s.st.QueueOfflineFile(cp.targetUID, cp.senderBare, offer.Serialize(), store.OfflineFile{
 		OfferID:   offerID,
 		TargetUID: cp.targetUID,
@@ -182,6 +183,8 @@ func (s *Server) receiveOfflineFile(nc net.Conn, cp *offlineCapture) {
 		CreatedAt: now.UTC().Format(time.RFC3339),
 		ExpiresAt: now.Add(offlineOfferTTL).UTC().Format(time.RFC3339),
 	})
+	s.releaseOfflineUpload(cp.targetUID, cp.size)
+	released = true
 	s.offlineMu.Unlock()
 	if qerr != nil {
 		s.filesState().deleteOffer(offerID)

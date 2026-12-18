@@ -5,6 +5,7 @@ package updater
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -14,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -26,6 +28,7 @@ const (
 	DefaultOwner     = "angelolandingin-dev"
 	DefaultRepo      = "outpost-server"
 	ManagerAssetName = "Outpost-Server-Manager-windows-amd64.exe"
+	MaxDownloadBytes = 256 << 20 // 256 MiB
 )
 
 // Info describes the latest available release relative to the running build.
@@ -85,6 +88,7 @@ type Client struct {
 	WebBaseURL   string // default https://github.com
 	HTTPClient   *http.Client
 	AllowedHosts []string // overrides default GitHub download hosts (for tests)
+	MaxBytes     int64    // overrides MaxDownloadBytes when > 0 (for tests)
 
 	mu    sync.Mutex
 	cache map[bool]cacheEntry
@@ -136,12 +140,40 @@ func (c *Client) httpClient(timeout time.Duration) *http.Client {
 	return &http.Client{Timeout: timeout}
 }
 
-func (c *Client) isAllowedDownloadURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Host == "" {
+func (c *Client) maxDownloadBytes() int64 {
+	if c.MaxBytes > 0 {
+		return c.MaxBytes
+	}
+	return MaxDownloadBytes
+}
+
+func (c *Client) downloadHTTPClient(timeout time.Duration) *http.Client {
+	dl := &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 10 {
+				return errors.New("too many redirects")
+			}
+			if !c.isAllowedRedirectURL(req.URL) {
+				return fmt.Errorf("refusing redirect to untrusted host %q", req.URL.Host)
+			}
+			return nil
+		},
+	}
+	if c.HTTPClient != nil && c.HTTPClient.Transport != nil {
+		dl.Transport = c.HTTPClient.Transport
+	}
+	return dl
+}
+
+func (c *Client) isAllowedRedirectURL(u *url.URL) bool {
+	if u == nil || u.Host == "" {
 		return false
 	}
 	if len(c.AllowedHosts) > 0 {
+		if !strings.EqualFold(u.Scheme, "https") && !strings.EqualFold(u.Scheme, "http") {
+			return false
+		}
 		for _, h := range c.AllowedHosts {
 			if strings.EqualFold(u.Host, h) {
 				return true
@@ -155,7 +187,40 @@ func (c *Client) isAllowedDownloadURL(raw string) bool {
 	host := strings.ToLower(u.Hostname())
 	return host == "github.com" ||
 		host == "objects.githubusercontent.com" ||
-		host == "release-assets.githubusercontent.com"
+		host == "release-assets.githubusercontent.com" ||
+		host == "github-releases.githubusercontent.com"
+}
+
+// IsAllowedDownloadURL reports whether raw is a valid release download URL
+// pinned to this client's configured GitHub repository (or test AllowedHosts).
+func (c *Client) IsAllowedDownloadURL(raw string) bool {
+	return c.isAllowedDownloadURL(raw)
+}
+
+func (c *Client) isAllowedDownloadURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || !c.isAllowedRedirectURL(u) {
+		return false
+	}
+	if len(c.AllowedHosts) > 0 {
+		return true
+	}
+	if !strings.EqualFold(u.Hostname(), "github.com") {
+		return false
+	}
+	if u.RawQuery != "" || u.Fragment != "" {
+		return false
+	}
+	prefix := fmt.Sprintf("/%s/%s/releases/download/", c.owner(), c.repo())
+	if !strings.HasPrefix(u.Path, prefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(u.Path, prefix)
+	segs := strings.Split(rest, "/")
+	if len(segs) != 2 || segs[0] == "" || segs[1] == "" || segs[0] == "." || segs[0] == ".." || segs[1] == "." || segs[1] == ".." {
+		return false
+	}
+	return true
 }
 
 // Check queries GitHub Releases for the latest available version.
@@ -253,7 +318,7 @@ func (c *Client) Check(ctx context.Context, currentVersion string, includePrerel
 		}
 	}
 
-	info = populateFromRelease(info, chosen, includePrereleases)
+	info = c.populateFromRelease(info, chosen, includePrereleases)
 	if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
 		c.mu.Lock()
 		c.cache[includePrereleases] = cacheEntry{etag: etag, info: info}
@@ -309,7 +374,7 @@ func (c *Client) fetchViaRedirect(ctx context.Context, info Info, includePrerele
 	return info, true
 }
 
-func populateFromRelease(info Info, rel githubRelease, includePrereleases bool) Info {
+func (c *Client) populateFromRelease(info Info, rel githubRelease, includePrereleases bool) Info {
 	info.LatestVersion = strings.TrimPrefix(strings.TrimSpace(rel.TagName), "v")
 	info.IsPrerelease = rel.Prerelease || strings.Contains(info.LatestVersion, "-")
 	if strings.TrimSpace(rel.HTMLURL) != "" {
@@ -329,6 +394,9 @@ func populateFromRelease(info Info, rel githubRelease, includePrereleases bool) 
 			continue
 		}
 		if !strings.Contains(lower, "manager") {
+			continue
+		}
+		if !c.isAllowedDownloadURL(asset.BrowserDownloadURL) {
 			continue
 		}
 		info.DownloadURL = asset.BrowserDownloadURL
@@ -396,6 +464,9 @@ func (c *Client) downloadAndApplyToPath(
 	exitFn func(),
 	relaunch bool,
 ) error {
+	if !c.isAllowedDownloadURL(downloadURL) {
+		return errors.New("refusing to download update from untrusted host")
+	}
 	emit := func(p Progress) {
 		if onProgress != nil {
 			onProgress(p)
@@ -409,7 +480,7 @@ func (c *Client) downloadAndApplyToPath(
 	}
 	req.Header.Set("User-Agent", "OutpostServer/updater")
 
-	client := c.httpClient(5 * time.Minute)
+	client := c.downloadHTTPClient(5 * time.Minute)
 	resp, err := client.Do(req)
 	if err != nil {
 		return fmt.Errorf("download failed: %w", err)
@@ -417,6 +488,11 @@ func (c *Client) downloadAndApplyToPath(
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("download returned HTTP %d", resp.StatusCode)
+	}
+
+	maxBytes := c.maxDownloadBytes()
+	if resp.ContentLength > maxBytes {
+		return fmt.Errorf("update file exceeds maximum allowed size (%d bytes)", maxBytes)
 	}
 
 	newPath := exePath + ".new"
@@ -437,6 +513,11 @@ func (c *Client) downloadAndApplyToPath(
 	for {
 		n, readErr := resp.Body.Read(buf)
 		if n > 0 {
+			if downloaded+int64(n) > maxBytes {
+				_ = out.Close()
+				_ = os.Remove(newPath)
+				return fmt.Errorf("update file exceeds maximum allowed size (%d bytes)", maxBytes)
+			}
 			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
 				_ = out.Close()
 				_ = os.Remove(newPath)
@@ -497,32 +578,11 @@ func (c *Client) downloadAndApplyToPath(
 		return errors.New("downloaded file is not a valid Windows executable")
 	}
 
-	// Verify SHA-256 against sibling SHA256SUMS.txt when published.
+	// Fail closed on SHA-256 verification against sibling SHA256SUMS.txt.
 	actualHash := hex.EncodeToString(hasher.Sum(nil))
-	if idx := strings.LastIndex(downloadURL, "/"); idx > 0 {
-		assetFile := downloadURL[idx+1:]
-		sumsURL := downloadURL[:idx+1] + "SHA256SUMS.txt"
-		if sReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURL, nil); err == nil {
-			sReq.Header.Set("User-Agent", "OutpostServer/updater")
-			if sResp, err := client.Do(sReq); err == nil {
-				if sResp.StatusCode == http.StatusOK {
-					if rawSums, err := io.ReadAll(io.LimitReader(sResp.Body, 64*1024)); err == nil {
-						for _, line := range strings.Split(string(rawSums), "\n") {
-							fields := strings.Fields(line)
-							if len(fields) >= 2 && strings.EqualFold(filepath.Base(fields[1]), assetFile) {
-								if !strings.EqualFold(fields[0], actualHash) {
-									_ = sResp.Body.Close()
-									_ = os.Remove(newPath)
-									return errors.New("update checksum verification failed")
-								}
-								break
-							}
-						}
-					}
-				}
-				_ = sResp.Body.Close()
-			}
-		}
+	if err := c.verifySiblingChecksum(ctx, client, downloadURL, actualHash); err != nil {
+		_ = os.Remove(newPath)
+		return err
 	}
 
 	emit(Progress{
@@ -570,6 +630,67 @@ func (c *Client) downloadAndApplyToPath(
 			time.Sleep(500 * time.Millisecond)
 			os.Exit(0)
 		}()
+	}
+	return nil
+}
+
+func (c *Client) verifySiblingChecksum(ctx context.Context, client *http.Client, downloadURL, actualHash string) error {
+	u, err := url.Parse(strings.TrimSpace(downloadURL))
+	if err != nil {
+		return fmt.Errorf("invalid download URL: %w", err)
+	}
+	assetFile := path.Base(u.Path)
+	if assetFile == "" || assetFile == "." || assetFile == "/" {
+		return errors.New("cannot determine asset filename for checksum verification")
+	}
+	sumsURLObj := *u
+	sumsURLObj.Path = path.Dir(u.Path) + "/SHA256SUMS.txt"
+	sumsURLObj.RawQuery = ""
+	sumsURLObj.Fragment = ""
+
+	sReq, err := http.NewRequestWithContext(ctx, http.MethodGet, sumsURLObj.String(), nil)
+	if err != nil {
+		return fmt.Errorf("build checksum request: %w", err)
+	}
+	sReq.Header.Set("User-Agent", "OutpostServer/updater")
+	sResp, err := client.Do(sReq)
+	if err != nil {
+		return fmt.Errorf("fetch SHA256SUMS.txt: %w", err)
+	}
+	defer sResp.Body.Close()
+	if sResp.StatusCode != http.StatusOK {
+		return fmt.Errorf("SHA256SUMS.txt returned HTTP %d", sResp.StatusCode)
+	}
+	rawSums, err := io.ReadAll(io.LimitReader(sResp.Body, 64*1024))
+	if err != nil {
+		return fmt.Errorf("read SHA256SUMS.txt: %w", err)
+	}
+
+	found := false
+	expectedHash := ""
+	for _, line := range strings.Split(string(rawSums), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		name := strings.TrimPrefix(fields[1], "*")
+		if strings.EqualFold(path.Base(strings.ReplaceAll(name, "\\", "/")), assetFile) {
+			expectedHash = strings.ToLower(strings.TrimSpace(fields[0]))
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Errorf("SHA256SUMS.txt missing checksum entry for %s", assetFile)
+	}
+	if len(expectedHash) != 64 {
+		return errors.New("invalid SHA-256 format in SHA256SUMS.txt")
+	}
+	if _, err := hex.DecodeString(expectedHash); err != nil {
+		return errors.New("invalid SHA-256 hex in SHA256SUMS.txt")
+	}
+	if subtle.ConstantTimeCompare([]byte(expectedHash), []byte(strings.ToLower(actualHash))) != 1 {
+		return errors.New("update checksum verification failed")
 	}
 	return nil
 }

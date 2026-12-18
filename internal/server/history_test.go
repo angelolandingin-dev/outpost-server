@@ -938,3 +938,251 @@ func TestHistoryDeliveredStarRemovedVotesAndRoomActorColumns(t *testing.T) {
 		t.Fatalf("room cmd89 missing actor/room columns: %q", out)
 	}
 }
+
+func TestUnauthorizedDMReplaceDroppedAndDMDisplayedCap(t *testing.T) {
+	_, addr, st := startTestServer(t)
+	alice := histLogin(t, addr, "alice", "alice-pass", "om")
+	bob := histLogin(t, addr, "bob", "bob-pass", "om")
+	bob2 := histLogin(t, addr, "bob", "bob-pass", "om2")
+	histPresence(t, alice)
+	histPresence(t, bob)
+	histPresence(t, bob2)
+	histDrain(t, alice)
+	histDrain(t, bob)
+	histDrain(t, bob2)
+
+	// Alice sends dm_orig to Bob.
+	histSendDrain(t, alice, `<message to='2@a' type='chat' id='dm_orig'><body>alice original</body></message>`)
+	_ = histDrain(t, bob)
+	_ = histDrain(t, bob2)
+
+	// Bob tries unauthorized <replace> on Alice's message -> dropped completely (no live relay, no serverdelivered, no echo).
+	bobOut := histSendDrain(t, bob, `<message to='1@a' type='chat' id='dm_bad_rep'><body>forged</body><replace xmlns='urn:xmpp:message-correct:0' id='dm_orig'/></message>`)
+	if strings.Contains(bobOut, "serverdelivered") || strings.Contains(bobOut, "dm_orig") {
+		t.Fatalf("unauthorized DM replace got serverdelivered: %q", bobOut)
+	}
+	if aliceOut := histDrain(t, alice); strings.Contains(aliceOut, "dm_bad_rep") || strings.Contains(aliceOut, "forged") {
+		t.Fatalf("unauthorized DM replace relayed live to Alice: %q", aliceOut)
+	}
+	if bob2Out := histDrain(t, bob2); strings.Contains(bob2Out, "dm_bad_rep") || strings.Contains(bob2Out, "forged") {
+		t.Fatalf("unauthorized DM replace echoed to Bob's other session: %q", bob2Out)
+	}
+
+	// Disconnect Alice and verify unauthorized <replace> is NOT queued offline.
+	alice.close()
+	time.Sleep(50 * time.Millisecond)
+	histSendDrain(t, bob, `<message to='1@a' type='chat' id='dm_bad_off'><body>forged offline</body><replace xmlns='urn:xmpp:message-correct:0' id='dm_orig'/></message>`)
+	if off, _ := st.ListOffline(1); len(off) != 0 {
+		t.Fatalf("unauthorized DM replace queued offline for Alice: %+v", off)
+	}
+
+	// DM displayed cap: at most historyMaxDMDisplayedIDs (200) IDs processed per stanza.
+	ids := make([]string, 0, historyMaxDMDisplayedIDs+15)
+	for i := 0; i < historyMaxDMDisplayedIDs+15; i++ {
+		id := fmt.Sprintf("cap_dm_%03d", i)
+		ids = append(ids, id)
+		_, err := st.InsertMessageIfAbsent(&store.StoredMessage{
+			MsgID: id, ConvoType: "dm", ConvoKey: "1:2", SenderID: 1, RecipientID: 2, Body: "hi",
+		}, nil)
+		if err != nil {
+			t.Fatalf("insert %s: %v", id, err)
+		}
+	}
+	histSendDrain(t, bob, `<message to='1@a' type='chat'><x xmlns='jabber:x:event'><displayed/><id>`+strings.Join(ids, ",")+`</id></x></message>`)
+	recs, _ := st.ListReadReceiptsSince(1, "")
+	rCount := 0
+	for _, r := range recs {
+		if r.RMType == "R" && strings.HasPrefix(r.MsgID, "cap_dm_") {
+			rCount++
+		}
+	}
+	if rCount != historyMaxDMDisplayedIDs {
+		t.Fatalf("DM displayed R receipts = %d, want capped at %d", rCount, historyMaxDMDisplayedIDs)
+	}
+}
+
+func TestDMReceiptInjectionRejectedAndReceiptLookupScoped(t *testing.T) {
+	srv, addr, st := startTestServer(t)
+	carolID, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass")
+	if err != nil {
+		t.Fatalf("create carol: %v", err)
+	}
+	daveID, err := st.CreateUser(store.User{Username: "dave", DisplayName: "Dave"}, "dave-pass")
+	if err != nil {
+		t.Fatalf("create dave: %v", err)
+	}
+
+	bob := histLogin(t, addr, "bob", "bob-pass", "om")
+	histPresence(t, bob)
+	histDrain(t, bob)
+
+	// Bob tries to inject displayed, acknowledged, and delivered receipts for nonexistent message IDs to Alice.
+	histSendDrain(t, bob, `<message to='1@a' type='chat'><x xmlns='jabber:x:event'><displayed/><id>forged_disp</id></x></message>`)
+	histSendDrain(t, bob, `<message to='1@a' type='chat'><x xmlns='jabber:x:event'><acknowledged/><id>forged_ack</id></x></message>`)
+	histSendDrain(t, bob, `<message to='1@a' type='chat'><x xmlns='jabber:x:event'><delivered/><id>forged_dl</id></x></message>`)
+
+	if recs, _ := st.ListReadReceiptsSince(1, ""); len(recs) != 0 {
+		t.Fatalf("forged DM receipts injected into Alice's read_receipts: %+v", recs)
+	}
+
+	// Cross-conversation collision: Carol sends "shared_id" in a private room with Dave;
+	// Bob (not a member) sends a DM receipt for "shared_id" to Alice -> must NOT inject.
+	const secretRoom = "secret@conference.a"
+	if err := st.CreateRoom(store.Room{Key: secretRoom, Name: "Secret", CreatedBy: carolID, UpdatedAt: "2026-12-16 10:00:00", IsActive: true}, carolID); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if err := st.EnsureRoomMember(secretRoom, daveID, "M"); err != nil {
+		t.Fatalf("EnsureRoomMember: %v", err)
+	}
+	if _, err := st.InsertMessageIfAbsent(&store.StoredMessage{
+		MsgID: "shared_id", ConvoType: "room", ConvoKey: secretRoom, SenderID: carolID, Body: "top secret", CreatedAt: "2026-12-16 10:00:00",
+	}, nil); err != nil {
+		t.Fatalf("insert secret room msg: %v", err)
+	}
+
+	histSendDrain(t, bob, `<message to='1@a' type='chat'><x xmlns='jabber:x:event'><displayed/><id>shared_id</id></x></message>`)
+	if recs, _ := st.ListReadReceiptsSince(1, ""); len(recs) != 0 {
+		t.Fatalf("cross-convo receipt injected for Alice: %+v", recs)
+	}
+
+	// Scoped lookup: FindMessageForUser must NOT return Carol's secret room message to Bob.
+	if leaked, err := st.FindMessageForUser(2, "shared_id"); err != nil || leaked != nil {
+		t.Fatalf("FindMessageForUser leaked secret room msg to Bob: %+v, err=%v", leaked, err)
+	}
+	// Dave (an active member of secretRoom) CAN resolve it.
+	if visible, err := st.FindMessageForUser(daveID, "shared_id"); err != nil || visible == nil || visible.ConvoKey != secretRoom {
+		t.Fatalf("FindMessageForUser failed for member Dave: %+v, err=%v", visible, err)
+	}
+
+	// Even if Bob somehow has an SR receipt for "shared_id", cmd 89 must not classify it using Carol's secretRoom!
+	if err := st.UpsertReadReceipt(store.ReadReceipt{
+		UserID: 2, MsgID: "shared_id", RMType: "S", UpdatedAt: "2026-12-16 10:05:00",
+	}); err != nil {
+		t.Fatalf("UpsertReadReceipt: %v", err)
+	}
+	u2, _ := st.GetUserByID(2)
+	views := historyBuildReceiptViews(st, connSnapshot{hasUser: true, user: *u2}, []store.ReadReceipt{
+		{UserID: 2, MsgID: "shared_id", RMType: "S", UpdatedAt: "2026-12-16 10:05:00"},
+	})
+	if len(views) != 1 || views[0].isRoom || views[0].groupKey != "" || views[0].msg != nil {
+		t.Fatalf("historyBuildReceiptViews leaked foreign room metadata: %+v", views)
+	}
+	_ = srv
+}
+
+func TestReadSyncNonStarvationAndCursorModifiedSync(t *testing.T) {
+	_, addr, st := startTestServer(t)
+
+	// 1. Seed 1050 room reader rows (all older than the DM receipt) + 1 DM "R" receipt.
+	// Without pre-slice filtering, the 1000-row slice would starve the DM receipt.
+	const roomKey = "busy@conference.a"
+	if err := st.CreateRoom(store.Room{Key: roomKey, Name: "Busy", CreatedBy: 1, UpdatedAt: "2026-12-16 10:00:00", IsActive: true}, 1); err != nil {
+		t.Fatalf("CreateRoom: %v", err)
+	}
+	if err := st.EnsureRoomMember(roomKey, 2, "M"); err != nil {
+		t.Fatalf("EnsureRoomMember: %v", err)
+	}
+	for i := 0; i < 1050; i++ {
+		msgID := fmt.Sprintf("rm_%04d", i)
+		if _, err := st.UpsertRoomReader(1, roomKey, msgID, 2, "Bob", "2026-12-16 09:00:00"); err != nil {
+			t.Fatalf("UpsertRoomReader %d: %v", i, err)
+		}
+	}
+	if _, err := st.InsertMessageIfAbsent(&store.StoredMessage{
+		MsgID: "dm_target", ConvoType: "dm", ConvoKey: "1:2", SenderID: 1, RecipientID: 2,
+		Body: "hello", CreatedAt: "2026-12-16 10:00:00",
+	}, &store.ReadReceipt{UserID: 1, MsgID: "dm_target", RMType: "S", UpdatedAt: "2026-12-16 10:00:00"}); err != nil {
+		t.Fatalf("insert dm_target: %v", err)
+	}
+	if err := st.UpsertReadReceipt(store.ReadReceipt{
+		UserID: 1, MsgID: "dm_target", RMType: "R", ActorUID: 2, ActorName: "Bob", UpdatedAt: "2026-12-16 10:05:00",
+	}); err != nil {
+		t.Fatalf("UpsertReadReceipt R: %v", err)
+	}
+
+	alice := histLogin(t, addr, "alice", "alice-pass", "om")
+	bob := histLogin(t, addr, "bob", "bob-pass", "om")
+
+	// DM cmd="89" must NOT be starved by the 1050 room_readers rows.
+	dmOut89 := histSendDrain(t, alice, `<message type='custom' mt='5' cmd='89' mid='R|0' dt=''/>`)
+	if !strings.Contains(histBodyText(t, dmOut89), "R|dm_target") {
+		t.Fatalf("cmd89 DM read sync was starved by room readers: %q", dmOut89)
+	}
+	// DM cmd="74" rmtype="R" must also NOT be starved.
+	dmOut74 := histSendDrain(t, alice, `<message type='custom' mt='5' cmd='74' rmtype='R' dt=''/>`)
+	if !strings.Contains(histBodyText(t, dmOut74), "dm_target|") {
+		t.Fatalf("cmd74 DM R read sync was starved: %q", dmOut74)
+	}
+
+	// 2. Unauthorized DM <acknowledge/> by non-author Bob must be dropped.
+	histPresence(t, alice)
+	histPresence(t, bob)
+	histDrain(t, alice)
+	histDrain(t, bob)
+	bobAckResp := histSendDrain(t, bob, `<message to='1@a' type='chat' id='bad_dm_ack'><x xmlns='jabber:x:event'><acknowledge/><id>dm_target</id></x></message>`)
+	_ = bobAckResp
+	if row, _ := st.FindMessage("dm", "1:2", "dm_target"); row == nil || row.AckRequired {
+		t.Fatalf("non-author DM acknowledge mutated ack_required: %+v", row)
+	}
+	if aliceDrain := histDrain(t, alice); strings.Contains(aliceDrain, "bad_dm_ack") {
+		t.Fatalf("unauthorized DM acknowledge relayed to Alice: %q", aliceDrain)
+	}
+
+	// 3. Cursor pagination (after_id + limit) and modified_at sync for older edited/deleted messages.
+	for i := 1; i <= 5; i++ {
+		if _, err := st.InsertMessageIfAbsent(&store.StoredMessage{
+			MsgID: fmt.Sprintf("pg_%d", i), ConvoType: "dm", ConvoKey: "1:2", SenderID: 1, RecipientID: 2,
+			Body: fmt.Sprintf("body %d", i), CreatedAt: "2026-12-16 11:00:00",
+		}, nil); err != nil {
+			t.Fatalf("insert pg_%d: %v", i, err)
+		}
+	}
+	// Insert an old message (created 2020) and edit it now -> modified_at is updated to now!
+	if _, err := st.InsertMessageIfAbsent(&store.StoredMessage{
+		MsgID: "old_edited", ConvoType: "dm", ConvoKey: "1:2", SenderID: 1, RecipientID: 2,
+		Body: "original old", CreatedAt: "2020-01-01 00:00:00",
+	}, nil); err != nil {
+		t.Fatalf("insert old_edited: %v", err)
+	}
+	if _, err := st.InsertMessageIfAbsent(&store.StoredMessage{
+		MsgID: "old_deleted", ConvoType: "dm", ConvoKey: "1:2", SenderID: 1, RecipientID: 2,
+		Body: "to delete", CreatedAt: "2020-01-01 00:00:00",
+	}, nil); err != nil {
+		t.Fatalf("insert old_deleted: %v", err)
+	}
+	if ok, err := st.EditMessage("dm", "1:2", "old_edited", "updated old"); err != nil || !ok {
+		t.Fatalf("EditMessage old_edited = %v, %v", ok, err)
+	}
+	if ok, err := st.DeleteMessage("dm", "1:2", "old_deleted"); err != nil || !ok {
+		t.Fatalf("DeleteMessage old_deleted = %v, %v", ok, err)
+	}
+
+	// Paginate 2 rows at a time from tdt='2026-12-16 10:30:00'.
+	var collected []string
+	afterID := ""
+	for page := 0; page < 10; page++ {
+		q := `<message type='custom' from='1@a/om' mt='15' synclog='1' tdt='2026-12-16 10:30:00' limit='2'`
+		if afterID != "" {
+			q += fmt.Sprintf(` after_id='%s'`, afterID)
+		}
+		q += `/>`
+		out := histSendDrain(t, alice, q)
+		collected = append(collected, out)
+		if !strings.Contains(out, `has_more="1"`) {
+			break
+		}
+		idx := strings.Index(out, `next_after_id="`)
+		if idx < 0 {
+			t.Fatalf("missing next_after_id when has_more=1: %q", out)
+		}
+		rest := out[idx+len(`next_after_id="`):]
+		end := strings.IndexByte(rest, '"')
+		afterID = rest[:end]
+	}
+	joined := strings.Join(collected, "\n")
+	for _, want := range []string{`id="pg_1"`, `id="pg_5"`, `id="old_edited"`, `<body>updated old</body>`, `id="old_deleted"`, `<replace xmlns="urn:xmpp:message-correct:0" id="old_deleted"`} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("paginated modified_at sync missing %q in:\n%s", want, joined)
+		}
+	}
+}

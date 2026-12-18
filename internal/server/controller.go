@@ -33,17 +33,18 @@ type LogEntry struct {
 type Controller struct {
 	opMu sync.Mutex
 
-	mu              sync.Mutex
-	cfgPath         string
-	cfg             config.Config
-	st              *store.Store
-	srv             *Server
-	ln              net.Listener
-	cancel          context.CancelFunc
-	done            chan struct{}
-	running         bool
-	restartRequired bool
-	lastErr         error
+	mu                  sync.Mutex
+	cfgPath             string
+	cfg                 config.Config
+	st                  *store.Store
+	srv                 *Server
+	ln                  net.Listener
+	cancel              context.CancelFunc
+	done                chan struct{}
+	running             bool
+	restartRequired     bool
+	fullRestartRequired bool
+	lastErr             error
 
 	logMu     sync.Mutex
 	logOut    io.Writer
@@ -79,6 +80,8 @@ func (w *controllerLogWriter) Write(p []byte) (int, error) {
 		level := "info"
 		lower := strings.ToLower(line)
 		switch {
+		case strings.HasPrefix(lower, "[audit]"):
+			level = "audit"
 		case strings.HasPrefix(lower, "warning:") || strings.Contains(lower, "warning:"):
 			level = "warn"
 		case strings.HasPrefix(lower, "error:") || strings.HasPrefix(lower, "panic"):
@@ -172,6 +175,14 @@ func (c *Controller) RestartRequired() bool {
 	return c.restartRequired
 }
 
+// FullRestartRequired reports whether saved config changes (such as AdminListen,
+// NoAdmin, AdminTLS, or DataDir) require a full process restart to take effect.
+func (c *Controller) FullRestartRequired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fullRestartRequired
+}
+
 // ListenAddr returns the active bound TCP address if running, or cfg.Listen otherwise.
 func (c *Controller) ListenAddr() string {
 	c.mu.Lock()
@@ -194,6 +205,21 @@ func (c *Controller) TLSInfo() TLSInfo {
 		tc = srv.getTLSConfig()
 	}
 	return InspectTLSConfig(cfg, tc)
+}
+
+// TLSConfig returns a clone of the active server's TLS config when running, or
+// loads/generates it from the current configuration when stopped.
+func (c *Controller) TLSConfig() (*tls.Config, error) {
+	c.mu.Lock()
+	cfg := c.cfg
+	srv := c.srv
+	c.mu.Unlock()
+	if srv != nil {
+		if tc := srv.getTLSConfig(); tc != nil {
+			return tc.Clone(), nil
+		}
+	}
+	return LoadOrGenerateTLSConfig(cfg)
 }
 
 // ValidateConfig checks listen addresses, TLS policy, and positive size limits.
@@ -221,6 +247,12 @@ func ValidateConfig(cfg config.Config) error {
 	}
 	if cfg.NoTLS && cfg.RequireTLS {
 		return errors.New("cannot combine noTls with requireTls")
+	}
+	if cfg.AdminTLS && cfg.NoTLS {
+		return errors.New("cannot combine adminTls with noTls")
+	}
+	if !cfg.NoAdmin && !cfg.AdminTLS && !config.IsLoopbackAddr(cfg.AdminListen) && !cfg.AllowPlaintextAdmin && !cfg.AllowInsecureRemote {
+		return errors.New("refusing non-loopback plain HTTP admin bind without allowPlaintextAdmin or adminTls")
 	}
 	if cfg.NoTLS && !config.IsLoopbackAddr(cfg.Listen) && !cfg.AllowInsecureRemote {
 		return errors.New("refusing non-loopback bind with TLS disabled without allowInsecureRemote")
@@ -287,8 +319,7 @@ func (c *Controller) startLocked() error {
 		return err
 	}
 
-	srv := New(cfg, st, c.srvLogger)
-	srv.SetTLSConfig(tlsCfg)
+	srv := newServerWithTLS(cfg, st, c.srvLogger, tlsCfg)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	if !cfg.NoRelay {
@@ -444,18 +475,24 @@ func (c *Controller) UpdateConfig(next config.Config) (bool, error) {
 	if c.running && configRequiresRestart(prev, next) {
 		c.restartRequired = true
 	}
+	if configRequiresFullRestart(prev, next) {
+		c.fullRestartRequired = true
+	}
 	rr := c.restartRequired
+	fr := c.fullRestartRequired
 	c.mu.Unlock()
 
-	c.Logf("info", "configuration saved (restartRequired=%v)", rr)
+	c.Logf("info", "configuration saved (restartRequired=%v, fullRestartRequired=%v)", rr, fr)
 	return rr, nil
 }
 
+// configRequiresRestart reports changes that take effect after a hot XMPP/relay
+// Controller.Restart.
 func configRequiresRestart(a, b config.Config) bool {
 	return a.Listen != b.Listen ||
 		a.Domain != b.Domain ||
+		a.CompanyName != b.CompanyName ||
 		a.ServerVersion != b.ServerVersion ||
-		a.DataDir != b.DataDir ||
 		a.TLSCert != b.TLSCert ||
 		a.TLSKey != b.TLSKey ||
 		a.NoTLS != b.NoTLS ||
@@ -466,8 +503,16 @@ func configRequiresRestart(a, b config.Config) bool {
 		a.PublicHost != b.PublicHost ||
 		a.MaxFileBytes != b.MaxFileBytes ||
 		a.MaxPhotoBytes != b.MaxPhotoBytes ||
-		a.NoRelay != b.NoRelay ||
+		a.NoRelay != b.NoRelay
+}
+
+// configRequiresFullRestart reports changes that require restarting the whole
+// process (admin HTTP listener or SQLite/data directory).
+func configRequiresFullRestart(a, b config.Config) bool {
+	return a.DataDir != b.DataDir ||
 		a.AdminListen != b.AdminListen ||
+		a.AdminTLS != b.AdminTLS ||
+		a.AllowPlaintextAdmin != b.AllowPlaintextAdmin ||
 		a.NoAdmin != b.NoAdmin
 }
 

@@ -15,6 +15,7 @@ import (
 	"math/big"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -574,5 +575,122 @@ func TestRequireRegisteredHash(t *testing.T) {
 	buf := make([]byte, 2)
 	if _, err := io.ReadFull(c2, buf); err != nil || string(buf) != "ok" {
 		t.Fatalf("read = %q err=%v", buf, err)
+	}
+}
+
+type blockingWriteConn struct {
+	net.Conn
+	writeStarted chan struct{}
+	unblock      chan struct{}
+	once         sync.Once
+}
+
+func (b *blockingWriteConn) Write(p []byte) (int, error) {
+	// Block on the SOCKS5 CONNECT reply (10 bytes starting with 0x05, 0x00, 0x00).
+	if len(p) == 10 && p[0] == 0x05 && p[1] == 0x00 && p[2] == 0x00 {
+		b.once.Do(func() { close(b.writeStarted) })
+		<-b.unblock
+	}
+	return b.Conn.Write(p)
+}
+
+func TestRelayMutexReleasedBeforeBlockingWrite(t *testing.T) {
+	svc := startRelay(t, nil)
+	addr := fmt.Sprintf("127.0.0.1:%d", svc.PlainPort())
+
+	// Create a synthetic connection whose SOCKS5 success write blocks indefinitely.
+	clientSide, serverSide := net.Pipe()
+	defer clientSide.Close()
+	bw := &blockingWriteConn{
+		Conn:         serverSide,
+		writeStarted: make(chan struct{}),
+		unblock:      make(chan struct{}),
+	}
+	defer close(bw.unblock)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		svc.serveConn(bw, false)
+	}()
+
+	// Send SOCKS5 greeting + CONNECT on clientSide without waiting for reply.
+	hashBlocked := testHash("blocked-peer")
+	go func() {
+		_, _ = clientSide.Write([]byte{0x05, 0x01, 0x00})
+		var greet [2]byte
+		_, _ = io.ReadFull(clientSide, greet[:])
+		req := []byte{0x05, 0x01, 0x00, 0x03, byte(len(hashBlocked))}
+		req = append(req, []byte(hashBlocked)...)
+		req = append(req, 0, 0)
+		_, _ = clientSide.Write(req)
+	}()
+
+	select {
+	case <-bw.writeStarted:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for blocked SOCKS5 success write")
+	}
+
+	// While bw is blocked inside writeFull(socksSuccess), another independent pair
+	// must pair and transfer immediately without waiting on bw!
+	otherHash := testHash("unblocked-pair")
+	c1 := dialSocks(t, addr)
+	c2 := dialSocks(t, addr)
+	pairConns(t, c1, c2, otherHash, "")
+	if _, err := c1.Write([]byte("fast")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(c2, buf); err != nil || string(buf) != "fast" {
+		t.Fatalf("concurrent pair read = %q err=%v", buf, err)
+	}
+	_ = clientSide.Close()
+}
+
+func TestRegisterHashPrunesExpiredEntries(t *testing.T) {
+	svc := startRelay(t, func(cfg *Config) {
+		cfg.RequireRegisteredHash = true
+	})
+	for i := 0; i < 10; i++ {
+		h := testHash(fmt.Sprintf("exp-%d", i))
+		if !svc.RegisterHash(h, 20*time.Millisecond, 1024) {
+			t.Fatalf("RegisterHash %d failed", i)
+		}
+	}
+	time.Sleep(50 * time.Millisecond)
+
+	fresh := testHash("fresh-entry")
+	if !svc.RegisterHash(fresh, time.Minute, 1024) {
+		t.Fatal("RegisterHash fresh failed")
+	}
+	svc.mu.Lock()
+	count := len(svc.registered)
+	svc.mu.Unlock()
+	if count != 1 {
+		t.Fatalf("registered map size after pruning = %d, want 1", count)
+	}
+}
+
+func TestRelaySetTLSConfigHotSwap(t *testing.T) {
+	tc1 := makeTestTLSConfig(t)
+	tc2 := makeTestTLSConfig(t)
+	svc := startRelay(t, func(cfg *Config) {
+		cfg.TLSListen = "127.0.0.1:0"
+		cfg.TLSConfig = tc1
+	})
+	svc.SetTLSConfig(tc2)
+
+	conn, err := tls.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", svc.TLSPort()), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("tls.Dial: %v", err)
+	}
+	defer conn.Close()
+	state := conn.ConnectionState()
+	if len(state.PeerCertificates) == 0 {
+		t.Fatal("no peer certificate presented")
+	}
+	if !bytes.Equal(state.PeerCertificates[0].Raw, tc2.Certificates[0].Certificate[0]) {
+		t.Fatal("relay did not serve hot-swapped TLS certificate")
 	}
 }
