@@ -23,13 +23,14 @@ const (
 	autostartRegValueName   = "OutpostServerManager"
 	trayClassName           = "OutpostServerManagerTrayWnd"
 
-	wmDestroy      = 0x0002
-	wmClose        = 0x0010
-	wmLButtonUp    = 0x0202
-	wmLButtonDbl   = 0x0203
-	wmRButtonUp    = 0x0205
-	wmUser         = 0x0400
-	wmTrayCallback = wmUser + 51
+	wmDestroy       = 0x0002
+	wmClose         = 0x0010
+	wmLButtonUp     = 0x0202
+	wmLButtonDbl    = 0x0203
+	wmRButtonUp     = 0x0205
+	wmUser          = 0x0400
+	wmTrayCallback  = wmUser + 51
+	wmUpdateTooltip = wmUser + 52
 
 	nimAdd     = 0x00000000
 	nimModify  = 0x00000001
@@ -39,6 +40,7 @@ const (
 	nifTip     = 0x00000004
 
 	mfString       = 0x00000000
+	mfGrayed       = 0x00000001
 	mfSeparator    = 0x00000800
 	tpmRightButton = 0x0002
 	tpmReturnCmd   = 0x0100
@@ -62,6 +64,7 @@ var (
 	procCloseHandle               = modKernel32.NewProc("CloseHandle")
 	procGetModuleHandleW          = modKernel32.NewProc("GetModuleHandleW")
 	procRegisterClassExW          = modUser32.NewProc("RegisterClassExW")
+	procRegisterWindowMessageW    = modUser32.NewProc("RegisterWindowMessageW")
 	procCreateWindowExW           = modUser32.NewProc("CreateWindowExW")
 	procDefWindowProcW            = modUser32.NewProc("DefWindowProcW")
 	procDestroyWindow             = modUser32.NewProc("DestroyWindow")
@@ -192,17 +195,27 @@ func SetWindowsAutostart(enabled bool) error {
 }
 
 type TrayCallbacks struct {
-	OnShow         func()
-	OnToggleServer func()
-	OnOpenWeb      func()
-	OnQuit         func()
-	IsRunning      func() bool
+	OnShow          func()
+	OnToggleServer  func()
+	OnOpenWeb       func()
+	OnQuit          func()
+	IsRunning       func() bool
+	WebAdminEnabled func() bool
 }
 
 type TrayController struct {
-	mu   sync.Mutex
-	hwnd uintptr
-	done chan struct{}
+	mu        sync.Mutex
+	hwnd      uintptr
+	stopping  bool
+	readyOnce sync.Once
+	ready     chan struct{}
+	done      chan struct{}
+}
+
+type trayInstance struct {
+	cb      TrayCallbacks
+	hIcon   uintptr
+	lastTip string
 }
 
 type wndClassExW struct {
@@ -250,16 +263,59 @@ type notifyIconDataW struct {
 }
 
 var (
-	trayRegistryMu sync.Mutex
-	trayRegistry   = map[uintptr]TrayCallbacks{}
+	trayRegistryMu   sync.Mutex
+	trayRegistry     = map[uintptr]*trayInstance{}
+	wmTaskbarCreated uint32
 )
 
+func trayTooltipText(cb TrayCallbacks) string {
+	if cb.IsRunning != nil {
+		if cb.IsRunning() {
+			return "Outpost Server Manager — Running"
+		}
+		return "Outpost Server Manager — Stopped"
+	}
+	return "Outpost Server Manager"
+}
+
+func makeNotifyIconData(hwnd, hIcon uintptr, tip string) notifyIconDataW {
+	nid := notifyIconDataW{
+		cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
+		hWnd:             hwnd,
+		uID:              1,
+		uFlags:           nifMessage | nifIcon | nifTip,
+		uCallbackMessage: wmTrayCallback,
+		hIcon:            hIcon,
+	}
+	u16 := syscall.StringToUTF16(tip)
+	if len(u16) > len(nid.szTip) {
+		u16 = append(u16[:len(nid.szTip)-1], 0)
+	}
+	copy(nid.szTip[:], u16)
+	return nid
+}
+
 func StartTray(cb TrayCallbacks) *TrayController {
-	tc := &TrayController{done: make(chan struct{})}
+	tc := &TrayController{
+		ready: make(chan struct{}),
+		done:  make(chan struct{}),
+	}
+	signalReady := func() {
+		tc.readyOnce.Do(func() { close(tc.ready) })
+	}
 	go func() {
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
+		defer signalReady()
 		defer close(tc.done)
+
+		if msgPtr, err := syscall.UTF16PtrFromString("TaskbarCreated"); err == nil {
+			if id, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(msgPtr))); id != 0 {
+				trayRegistryMu.Lock()
+				wmTaskbarCreated = uint32(id)
+				trayRegistryMu.Unlock()
+			}
+		}
 
 		hInst, _, _ := procGetModuleHandleW.Call(0)
 		clsPtr, _ := syscall.UTF16PtrFromString(trayClassName)
@@ -285,25 +341,46 @@ func StartTray(cb TrayCallbacks) *TrayController {
 			return
 		}
 
-		tc.mu.Lock()
-		tc.hwnd = hwnd
-		tc.mu.Unlock()
+		hIcon := createIconFromICOBytes(assets.IconICO, 32)
+		initialTip := trayTooltipText(cb)
+		inst := &trayInstance{
+			cb:      cb,
+			hIcon:   hIcon,
+			lastTip: initialTip,
+		}
 
 		trayRegistryMu.Lock()
-		trayRegistry[hwnd] = cb
+		trayRegistry[hwnd] = inst
 		trayRegistryMu.Unlock()
 
-		hIcon := createIconFromICOBytes(assets.IconICO, 32)
-		nid := notifyIconDataW{
-			cbSize:           uint32(unsafe.Sizeof(notifyIconDataW{})),
-			hWnd:             hwnd,
-			uID:              1,
-			uFlags:           nifMessage | nifIcon | nifTip,
-			uCallbackMessage: wmTrayCallback,
-			hIcon:            hIcon,
-		}
-		copy(nid.szTip[:], syscall.StringToUTF16("Outpost Server Manager"))
+		nid := makeNotifyIconData(hwnd, hIcon, initialTip)
 		_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+
+		tc.mu.Lock()
+		tc.hwnd = hwnd
+		earlyStop := tc.stopping
+		tc.mu.Unlock()
+		signalReady()
+
+		if earlyStop {
+			_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		}
+
+		// Periodically refresh the tray tooltip so live Running/Stopped transitions
+		// triggered from Web Admin or CLI also reflect in the system tray.
+		stopTicker := make(chan struct{})
+		go func() {
+			ticker := time.NewTicker(5 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopTicker:
+					return
+				case <-ticker.C:
+					tc.RefreshTooltip()
+				}
+			}
+		}()
 
 		var m msg
 		for {
@@ -314,6 +391,7 @@ func StartTray(cb TrayCallbacks) *TrayController {
 			_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
 			_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 		}
+		close(stopTicker)
 
 		_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 		if hIcon != 0 {
@@ -326,20 +404,65 @@ func StartTray(cb TrayCallbacks) *TrayController {
 	return tc
 }
 
-func (tc *TrayController) Stop() {
+// RefreshTooltip posts a message to the tray window thread to update the
+// tooltip text if the server's running state changed.
+func (tc *TrayController) RefreshTooltip() {
 	if tc == nil {
 		return
 	}
 	tc.mu.Lock()
 	hwnd := tc.hwnd
+	stopping := tc.stopping
 	tc.mu.Unlock()
+	if hwnd != 0 && !stopping {
+		_, _, _ = procPostMessageW.Call(hwnd, wmUpdateTooltip, 0, 0)
+	}
+}
+
+func (tc *TrayController) Stop() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.stopping = true
+	hwnd := tc.hwnd
+	tc.mu.Unlock()
+
+	if hwnd == 0 {
+		select {
+		case <-tc.ready:
+		case <-tc.done:
+			return
+		case <-time.After(2 * time.Second):
+			return
+		}
+		tc.mu.Lock()
+		hwnd = tc.hwnd
+		tc.mu.Unlock()
+	}
 	if hwnd != 0 {
 		_, _, _ = procPostMessageW.Call(hwnd, wmClose, 0, 0)
 	}
-	<-tc.done
+	select {
+	case <-tc.done:
+	case <-time.After(3 * time.Second):
+	}
 }
 
 func trayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
+	trayRegistryMu.Lock()
+	taskbarMsg := wmTaskbarCreated
+	inst := trayRegistry[hwnd]
+	trayRegistryMu.Unlock()
+
+	if taskbarMsg != 0 && uMsg == taskbarMsg && inst != nil {
+		tip := trayTooltipText(inst.cb)
+		inst.lastTip = tip
+		nid := makeNotifyIconData(hwnd, inst.hIcon, tip)
+		_, _, _ = procShellNotifyIconW.Call(nimAdd, uintptr(unsafe.Pointer(&nid)))
+		return 0
+	}
+
 	switch uMsg {
 	case wmClose:
 		_, _, _ = procDestroyWindow.Call(hwnd)
@@ -347,11 +470,22 @@ func trayWndProc(hwnd uintptr, uMsg uint32, wParam, lParam uintptr) uintptr {
 	case wmDestroy:
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
+	case wmUpdateTooltip:
+		if inst != nil {
+			tip := trayTooltipText(inst.cb)
+			if tip != inst.lastTip {
+				inst.lastTip = tip
+				nid := makeNotifyIconData(hwnd, inst.hIcon, tip)
+				_, _, _ = procShellNotifyIconW.Call(nimModify, uintptr(unsafe.Pointer(&nid)))
+			}
+		}
+		return 0
 	case wmTrayCallback:
 		ev := uint32(lParam)
-		trayRegistryMu.Lock()
-		cb := trayRegistry[hwnd]
-		trayRegistryMu.Unlock()
+		if inst == nil {
+			return 0
+		}
+		cb := inst.cb
 		switch ev {
 		case wmLButtonUp, wmLButtonDbl:
 			if cb.OnShow != nil {
@@ -373,20 +507,24 @@ func showTrayMenu(hwnd uintptr, cb TrayCallbacks) {
 	}
 	defer procDestroyMenu.Call(menu)
 
-	appendItem := func(id uintptr, label string) {
+	appendItem := func(id uintptr, label string, flags uintptr) {
 		p, _ := syscall.UTF16PtrFromString(label)
-		_, _, _ = procAppendMenuW.Call(menu, mfString, id, uintptr(unsafe.Pointer(p)))
+		_, _, _ = procAppendMenuW.Call(menu, flags, id, uintptr(unsafe.Pointer(p)))
 	}
 
-	appendItem(menuOpen, "Open Outpost Server Manager")
+	appendItem(menuOpen, "Open Outpost Server Manager", mfString)
 	toggleLabel := "Start Server"
 	if cb.IsRunning != nil && cb.IsRunning() {
 		toggleLabel = "Stop Server"
 	}
-	appendItem(menuToggleSrv, toggleLabel)
-	appendItem(menuOpenWeb, "Open Web Admin")
+	appendItem(menuToggleSrv, toggleLabel, mfString)
+	webFlags := uintptr(mfString)
+	if cb.WebAdminEnabled != nil && !cb.WebAdminEnabled() {
+		webFlags |= mfGrayed
+	}
+	appendItem(menuOpenWeb, "Open Web Admin", webFlags)
 	_, _, _ = procAppendMenuW.Call(menu, mfSeparator, 0, 0)
-	appendItem(menuQuit, "Quit")
+	appendItem(menuQuit, "Quit", mfString)
 
 	var pt point
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))

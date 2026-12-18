@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/angelolandingin-dev/outpost-server/internal/store"
 	"github.com/angelolandingin-dev/outpost-server/internal/xmlstream"
 )
 
@@ -125,10 +126,19 @@ func (s *Server) DisconnectUser(userID int64) int {
 	return closed
 }
 
+// RefreshUserSnapshot updates the cached user record (including Role,
+// DisplayName, etc.) on all live XMPP connections for u.ID.
+func (s *Server) RefreshUserSnapshot(u *store.User) {
+	if s == nil || u == nil || u.ID <= 0 {
+		return
+	}
+	s.updateUserSnapshot(u)
+}
+
 // TLSInfo inspects the server's active TLS configuration.
 func (s *Server) TLSInfo() TLSInfo {
 	if s == nil {
-		return TLSInfo{Source: "disabled", DNSNames: []string{}, IPAddresses: []string{}}
+		return TLSInfo{Source: "disabled", DNSNames: []string{}, IPAddresses: []string{}, SANs: []string{}}
 	}
 	return InspectTLSConfig(s.cfg, s.getTLSConfig())
 }

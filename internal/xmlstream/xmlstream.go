@@ -17,12 +17,14 @@ import (
 const (
 	MaxStanzaSize = 1 << 20  // 1 MiB max complete stanza size
 	MaxTagSize    = 64 << 10 // 64 KiB max open-tag, comment, CDATA, PI, or DOCTYPE size
+	MaxSkipBytes  = 64 << 10 // 64 KiB max consecutive whitespace/comments/PIs skipped before a stanza
 	MaxDepth      = 64       // max XML element nesting depth
 )
 
 var (
 	ErrStanzaTooLarge     = errors.New("xmlstream: stanza exceeds max size")
 	ErrTagTooLarge        = errors.New("xmlstream: tag or directive exceeds max size")
+	ErrSkipLimitExceeded  = errors.New("xmlstream: excessive whitespace or comments between stanzas")
 	ErrMaxDepth           = errors.New("xmlstream: nesting depth exceeds limit")
 	ErrInvalidStream      = errors.New("xmlstream: invalid stream syntax")
 	ErrDuplicateAttr      = errors.New("xmlstream: duplicate attribute")
@@ -314,6 +316,7 @@ func parseNode(dec *xml.Decoder, se xml.StartElement, depth int) (*Node, error) 
 		}
 		n.Attrs = append(n.Attrs, Attr{Local: local, Value: a.Value})
 	}
+	var textBuf strings.Builder
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -339,8 +342,9 @@ func parseNode(dec *xml.Decoder, se xml.StartElement, depth int) (*Node, error) 
 					return nil, ErrIllegalControlChar
 				}
 			}
-			n.Text += string(t)
+			textBuf.Write(t)
 		case xml.EndElement:
+			n.Text = textBuf.String()
 			return n, nil
 		}
 	}
@@ -379,12 +383,17 @@ func NewReader(r io.Reader) *Reader {
 }
 
 func (r *Reader) Next() (Token, error) {
+	skipped := 0
 	for {
 		b, err := r.br.ReadByte()
 		if err != nil {
 			return Token{}, err
 		}
 		if isXMLSpace(b) {
+			skipped++
+			if skipped > MaxSkipBytes {
+				return Token{}, ErrSkipLimitExceeded
+			}
 			continue
 		}
 		if b != '<' {
@@ -403,15 +412,35 @@ func (r *Reader) Next() (Token, error) {
 			return Token{}, ErrIllegalControlChar
 		}
 		if first == '?' {
-			if _, err := readUntilString(r.br, "?>", MaxTagSize); err != nil {
+			rem := MaxSkipBytes - skipped - 2
+			if rem <= 0 {
+				return Token{}, ErrSkipLimitExceeded
+			}
+			limit := minInt(MaxTagSize, rem)
+			body, err := readUntilString(r.br, "?>", limit)
+			if err != nil {
+				if errors.Is(err, ErrTagTooLarge) && rem < MaxTagSize {
+					return Token{}, ErrSkipLimitExceeded
+				}
 				return Token{}, wrapEOF(err)
 			}
+			skipped += 2 + len(body)
 			continue
 		}
 		if first == '!' {
-			if err := skipBangConstruct(r.br, MaxTagSize); err != nil {
+			rem := MaxSkipBytes - skipped - 2
+			if rem <= 0 {
+				return Token{}, ErrSkipLimitExceeded
+			}
+			limit := minInt(MaxTagSize, rem)
+			consumed, err := skipBangConstruct(r.br, limit)
+			if err != nil {
+				if errors.Is(err, ErrTagTooLarge) && rem < MaxTagSize {
+					return Token{}, ErrSkipLimitExceeded
+				}
 				return Token{}, wrapEOF(err)
 			}
+			skipped += 2 + consumed
 			continue
 		}
 
@@ -539,30 +568,36 @@ func minInt(a, b int) int {
 
 // skipBangConstruct consumes a top-level comment (<!--...-->), CDATA (<![CDATA[...]]>),
 // or DOCTYPE/declaration (<!DOCTYPE ... [...]>), bounded by maxBytes.
-func skipBangConstruct(br *bufio.Reader, maxBytes int) error {
+func skipBangConstruct(br *bufio.Reader, maxBytes int) (int, error) {
+	if maxBytes <= 0 {
+		return 0, ErrTagTooLarge
+	}
 	b, err := br.ReadByte()
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if isIllegalControlByte(b) {
-		return ErrIllegalControlChar
+		return 1, ErrIllegalControlChar
 	}
 	if b == '-' {
+		if maxBytes < 2 {
+			return 1, ErrTagTooLarge
+		}
 		b2, err := br.ReadByte()
 		if err != nil {
-			return err
+			return 1, err
 		}
 		if b2 != '-' {
-			return fmt.Errorf("%w: malformed comment", ErrInvalidStream)
+			return 2, fmt.Errorf("%w: malformed comment", ErrInvalidStream)
 		}
-		_, err = readUntilString(br, "-->", maxBytes-2)
-		return err
+		rest, err := readUntilString(br, "-->", maxBytes-2)
+		return 2 + len(rest), err
 	}
 	if b == '[' {
-		_, err = readUntilString(br, "]]>", maxBytes-1)
-		return err
+		rest, err := readUntilString(br, "]]>", maxBytes-1)
+		return 1 + len(rest), err
 	}
-	return skipDirective(br, b, maxBytes-1)
+	return skipDirective(br, b, maxBytes)
 }
 
 // readInnerBang reads a comment or CDATA inside a stanza (after "<!" has been read).
@@ -612,7 +647,7 @@ func readInnerBang(br *bufio.Reader, maxBytes int) (string, error) {
 
 // skipDirective skips <!DOCTYPE ... [...]> or similar top-level declarations,
 // handling quoted strings and [...] internal subsets cleanly.
-func skipDirective(br *bufio.Reader, first byte, maxBytes int) error {
+func skipDirective(br *bufio.Reader, first byte, maxBytes int) (int, error) {
 	var quote byte
 	bracketDepth := 0
 	count := 1
@@ -643,19 +678,19 @@ func skipDirective(br *bufio.Reader, first byte, maxBytes int) error {
 		return false, nil
 	}
 	if done, err := handle(first); err != nil || done {
-		return err
+		return count, err
 	}
 	for {
 		if count >= maxBytes {
-			return ErrTagTooLarge
+			return count, ErrTagTooLarge
 		}
 		b, err := br.ReadByte()
 		if err != nil {
-			return err
+			return count, err
 		}
 		count++
 		if done, err := handle(b); err != nil || done {
-			return err
+			return count, err
 		}
 	}
 }

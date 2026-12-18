@@ -37,8 +37,6 @@ func (s *Store) UpsertRoomReader(ownerUID int64, roomKey, msgID string, readerUI
 // ListRoomReadersSince returns room readers for messages owned by ownerUID,
 // optionally only rows first seen after since, in first-seen order.
 func (s *Store) ListRoomReadersSince(ownerUID int64, since string) ([]RoomReader, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	query := `SELECT owner_uid, room_key, msg_id, reader_uid, reader_name, seen_at FROM room_readers WHERE owner_uid = ?`
 	args := []any{ownerUID}
 	if strings.TrimSpace(since) != "" {
@@ -88,8 +86,6 @@ func (s *Store) RoomReadersForMessages(ownerUID int64, msgIDs []string) (map[str
 	if ownerUID <= 0 || len(ids) == 0 {
 		return out, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	const chunkSize = 400
 	for start := 0; start < len(ids); start += chunkSize {
 		end := start + chunkSize
@@ -141,8 +137,6 @@ func (s *Store) RoomMessageOwners(roomKey string, msgIDs []string) (map[string]i
 	if roomKey == "" || len(ids) == 0 {
 		return out, nil
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	const chunkSize = 400
 	for start := 0; start < len(ids); start += chunkSize {
 		end := start + chunkSize

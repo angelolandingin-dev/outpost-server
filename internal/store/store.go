@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,12 +30,22 @@ var (
 )
 
 const (
-	pbkdf2Iterations  = 600000
-	MaxOfflinePerUser = 5000
-	schemaVersion     = 7
+	pbkdf2Iterations       = 600000
+	MaxOfflinePerUser      = 5000
+	MaxOfflineBytesPerUser = 64 << 20 // 64 MiB
+	schemaVersion          = 8
 )
 
-var dummySalt = []byte("outpost-dummy-salt-v2")
+var (
+	dummySalt = []byte("outpost-dummy-salt-v2")
+	pbkdf2Sem = make(chan struct{}, max(2, runtime.NumCPU()))
+)
+
+func derivePBKDF2Key(password string, salt []byte, iter, keyLen int) ([]byte, error) {
+	pbkdf2Sem <- struct{}{}
+	defer func() { <-pbkdf2Sem }()
+	return pbkdf2.Key(sha256.New, password, salt, iter, keyLen)
+}
 
 type User struct {
 	ID              int64
@@ -71,11 +82,21 @@ type OfflineFile struct {
 	SID       string
 	CreatedAt string
 	ExpiresAt string
+	FromJID   string
+	Stanza    string
 }
 
 type Store struct {
-	db *sql.DB
-	mu sync.Mutex
+	db                     *sql.DB
+	mu                     sync.Mutex
+	maxOfflineBytesPerUser int64
+}
+
+func (s *Store) maxOfflineBytes() int64 {
+	if s.maxOfflineBytesPerUser > 0 {
+		return s.maxOfflineBytesPerUser
+	}
+	return MaxOfflineBytesPerUser
 }
 
 func sqliteDSN(path string) string {
@@ -91,7 +112,7 @@ func sqliteDSN(path string) string {
 		}
 		parts[i] = url.PathEscape(p)
 	}
-	return "file:" + strings.Join(parts, "/") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"
+	return "file:" + strings.Join(parts, "/") + "?_pragma=busy_timeout(5000)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)"
 }
 
 func Open(path string) (*Store, error) {
@@ -104,7 +125,15 @@ func Open(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(1)
+	if path == ":memory:" {
+		// In-memory SQLite databases are per-connection; keep a single shared conn.
+		db.SetMaxOpenConns(1)
+	} else {
+		// File-backed WAL databases allow concurrent readers while s.mu serializes writers.
+		maxOpen := max(4, runtime.NumCPU())
+		db.SetMaxOpenConns(maxOpen)
+		db.SetMaxIdleConns(4)
+	}
 	s := &Store{db: db}
 	if err := s.migrate(); err != nil {
 		_ = db.Close()
@@ -129,7 +158,13 @@ func (s *Store) SchemaVersion() (int, error) {
 }
 
 func (s *Store) hasColumn(table, column string) (bool, error) {
-	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	return hasColumnQuery(s.db, table, column)
+}
+
+func hasColumnQuery(q interface {
+	Query(query string, args ...any) (*sql.Rows, error)
+}, table, column string) (bool, error) {
+	rows, err := q.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
 	if err != nil {
 		return false, err
 	}
@@ -149,9 +184,30 @@ func (s *Store) hasColumn(table, column string) (bool, error) {
 	return false, rows.Err()
 }
 
+func (s *Store) runMigrationTx(version int, fn func(tx *sql.Tx) error) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, version)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) tableExists(table string) (bool, error) {
+	return tableExistsQuery(s.db, table)
+}
+
+func tableExistsQuery(q interface {
+	QueryRow(query string, args ...any) *sql.Row
+}, table string) (bool, error) {
 	var name string
-	err := s.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
+	err := q.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}
@@ -302,12 +358,14 @@ func (s *Store) migrate() error {
 			)`,
 			`CREATE INDEX IF NOT EXISTS idx_room_members_user ON room_members(user_id, is_active)`,
 		}
-		for _, q := range v3 {
-			if _, err := s.db.Exec(q); err != nil {
-				return err
+		if err := s.runMigrationTx(3, func(tx *sql.Tx) error {
+			for _, q := range v3 {
+				if _, err := tx.Exec(q); err != nil {
+					return err
+				}
 			}
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 3`); err != nil {
+			return nil
+		}); err != nil {
 			return err
 		}
 		cur = 3
@@ -368,12 +426,14 @@ func (s *Store) migrate() error {
 				PRIMARY KEY (user_id, setting_key)
 			)`,
 		}
-		for _, q := range v4 {
-			if _, err := s.db.Exec(q); err != nil {
-				return err
+		if err := s.runMigrationTx(4, func(tx *sql.Tx) error {
+			for _, q := range v4 {
+				if _, err := tx.Exec(q); err != nil {
+					return err
+				}
 			}
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 4`); err != nil {
+			return nil
+		}); err != nil {
 			return err
 		}
 		cur = 4
@@ -395,12 +455,14 @@ func (s *Store) migrate() error {
 			`CREATE INDEX IF NOT EXISTS idx_offline_files_target ON offline_files(target_uid)`,
 			`CREATE INDEX IF NOT EXISTS idx_offline_files_expires ON offline_files(expires_at)`,
 		}
-		for _, q := range v5 {
-			if _, err := s.db.Exec(q); err != nil {
-				return err
+		if err := s.runMigrationTx(5, func(tx *sql.Tx) error {
+			for _, q := range v5 {
+				if _, err := tx.Exec(q); err != nil {
+					return err
+				}
 			}
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 5`); err != nil {
+			return nil
+		}); err != nil {
 			return err
 		}
 		cur = 5
@@ -413,18 +475,20 @@ func (s *Store) migrate() error {
 			{"read_receipts", "actor_name", `ALTER TABLE read_receipts ADD COLUMN actor_name TEXT NOT NULL DEFAULT ''`},
 			{"messages", "votes", `ALTER TABLE messages ADD COLUMN votes TEXT NOT NULL DEFAULT ''`},
 		}
-		for _, a := range alters {
-			has, err := s.hasColumn(a.table, a.column)
-			if err != nil {
-				return err
-			}
-			if !has {
-				if _, err := s.db.Exec(a.ddl); err != nil {
+		if err := s.runMigrationTx(6, func(tx *sql.Tx) error {
+			for _, a := range alters {
+				has, err := hasColumnQuery(tx, a.table, a.column)
+				if err != nil {
 					return err
 				}
+				if !has {
+					if _, err := tx.Exec(a.ddl); err != nil {
+						return err
+					}
+				}
 			}
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 6`); err != nil {
+			return nil
+		}); err != nil {
 			return err
 		}
 		cur = 6
@@ -449,15 +513,65 @@ func (s *Store) migrate() error {
 				WHERE rmtype = 'R' AND room_key <> '' AND actor_uid > 0`,
 			`DELETE FROM read_receipts WHERE rmtype = 'R' AND room_key <> '' AND actor_uid > 0`,
 		}
-		for _, q := range v7 {
-			if _, err := s.db.Exec(q); err != nil {
-				return err
+		if err := s.runMigrationTx(7, func(tx *sql.Tx) error {
+			for _, q := range v7 {
+				if _, err := tx.Exec(q); err != nil {
+					return err
+				}
 			}
-		}
-		if _, err := s.db.Exec(`PRAGMA user_version = 7`); err != nil {
+			return nil
+		}); err != nil {
 			return err
 		}
 		cur = 7
+	}
+
+	if cur < 8 {
+		if err := s.runMigrationTx(8, func(tx *sql.Tx) error {
+			hasMessages, err := tableExistsQuery(tx, "messages")
+			if err != nil {
+				return err
+			}
+			if hasMessages {
+				hasMod, err := hasColumnQuery(tx, "messages", "modified_at")
+				if err != nil {
+					return err
+				}
+				if !hasMod {
+					if _, err := tx.Exec(`ALTER TABLE messages ADD COLUMN modified_at TEXT NOT NULL DEFAULT ''`); err != nil {
+						return err
+					}
+				}
+				for _, q := range []string{
+					`UPDATE messages SET modified_at = created_at WHERE modified_at = ''`,
+					`CREATE INDEX IF NOT EXISTS idx_messages_dm_sender ON messages(convo_type, sender_id, id)`,
+					`CREATE INDEX IF NOT EXISTS idx_messages_dm_recipient ON messages(convo_type, recipient_id, id)`,
+					`CREATE INDEX IF NOT EXISTS idx_messages_modified ON messages(modified_at, id)`,
+				} {
+					if _, err := tx.Exec(q); err != nil {
+						return err
+					}
+				}
+			}
+			if ok, err := tableExistsQuery(tx, "read_receipts"); err != nil {
+				return err
+			} else if ok {
+				if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_read_receipts_user_updated ON read_receipts(user_id, updated_at)`); err != nil {
+					return err
+				}
+			}
+			if ok, err := tableExistsQuery(tx, "room_readers"); err != nil {
+				return err
+			} else if ok {
+				if _, err := tx.Exec(`CREATE INDEX IF NOT EXISTS idx_room_readers_owner_msg ON room_readers(owner_uid, msg_id)`); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		cur = 8
 	}
 
 	return nil
@@ -472,7 +586,7 @@ func hashPasswordWithIterations(password string, iter int) (string, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
-	key, err := pbkdf2.Key(sha256.New, password, salt, iter, 32)
+	key, err := derivePBKDF2Key(password, salt, iter, 32)
 	if err != nil {
 		return "", err
 	}
@@ -496,7 +610,7 @@ func checkPassword(stored, password string) bool {
 	if err != nil {
 		return false
 	}
-	got, err := pbkdf2.Key(sha256.New, password, salt, iter, len(want))
+	got, err := derivePBKDF2Key(password, salt, iter, len(want))
 	if err != nil {
 		return false
 	}
@@ -593,6 +707,58 @@ func (s *Store) GetUserByID(id int64) (*User, error) {
 	return u, err
 }
 
+// GetUsersByIDs fetches users matching ids in chunked queries to avoid N+1 lookups.
+func (s *Store) GetUsersByIDs(ids []int64) (map[int64]User, error) {
+	out := make(map[int64]User, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	seen := make(map[int64]struct{}, len(ids))
+	unique := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		unique = append(unique, id)
+	}
+	const chunkSize = 400
+	for start := 0; start < len(unique); start += chunkSize {
+		end := start + chunkSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		rows, err := s.db.Query(`SELECT `+userCols+` FROM users WHERE id IN (`+strings.Join(placeholders, ",")+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			u, err := scanUser(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[u.ID] = *u
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // GetActiveUserByID looks up an active user by numeric server id.
 func (s *Store) GetActiveUserByID(id int64) (*User, error) {
 	row := s.db.QueryRow(`SELECT `+userCols+` FROM users WHERE id = ? AND is_active = 1`, id)
@@ -636,14 +802,14 @@ func (s *Store) VerifyPassword(login, password string) (*User, error) {
 	u, err := s.GetUserByLogin(login)
 	if err != nil {
 		// Run dummy PBKDF2 to equalize response timing against user enumeration.
-		_, _ = pbkdf2.Key(sha256.New, password, dummySalt, pbkdf2Iterations, 32)
+		_, _ = derivePBKDF2Key(password, dummySalt, pbkdf2Iterations, 32)
 		if errors.Is(err, ErrUserNotFound) {
 			return nil, ErrBadPassword
 		}
 		return nil, err
 	}
 	if !u.IsActive {
-		_, _ = pbkdf2.Key(sha256.New, password, dummySalt, pbkdf2Iterations, 32)
+		_, _ = derivePBKDF2Key(password, dummySalt, pbkdf2Iterations, 32)
 		return nil, ErrBadPassword
 	}
 	var hash string
@@ -702,10 +868,11 @@ func (s *Store) QueueOffline(toUser int64, fromJID, stanza string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var count int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM offline_messages WHERE to_user = ?`, toUser).Scan(&count); err != nil {
+	var totalBytes int64
+	if err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(stanza AS BLOB))), 0) FROM offline_messages WHERE to_user = ?`, toUser).Scan(&count, &totalBytes); err != nil {
 		return err
 	}
-	if count >= MaxOfflinePerUser {
+	if count >= MaxOfflinePerUser || totalBytes+int64(len(stanza)) > s.maxOfflineBytes() {
 		return ErrOfflineQueueFull
 	}
 	_, err := s.db.Exec(`INSERT INTO offline_messages (to_user, from_jid, stanza, created_at) VALUES (?, ?, ?, ?)`,
@@ -720,10 +887,11 @@ func (s *Store) QueueOfflineFile(toUser int64, fromJID, stanza string, f Offline
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var count int
-	if err := s.db.QueryRow(`SELECT COUNT(*) FROM offline_messages WHERE to_user = ?`, toUser).Scan(&count); err != nil {
+	var totalBytes int64
+	if err := s.db.QueryRow(`SELECT COUNT(*), COALESCE(SUM(LENGTH(CAST(stanza AS BLOB))), 0) FROM offline_messages WHERE to_user = ?`, toUser).Scan(&count, &totalBytes); err != nil {
 		return err
 	}
-	if count >= MaxOfflinePerUser {
+	if count >= MaxOfflinePerUser || totalBytes+int64(len(stanza)) > s.maxOfflineBytes() {
 		return ErrOfflineQueueFull
 	}
 	tx, err := s.db.Begin()
@@ -748,11 +916,14 @@ func (s *Store) QueueOfflineFile(toUser int64, fromJID, stanza string, f Offline
 	return tx.Commit()
 }
 
-// ListOfflineFiles returns every persisted offline file offer.
+// ListOfflineFiles returns every persisted offline file offer, joined with
+// its queued offline_messages metadata (from_jid, stanza) when present.
 func (s *Store) ListOfflineFiles() ([]OfflineFile, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	rows, err := s.db.Query(`SELECT offer_id, seq, target_uid, path, size, hash, sid, created_at, expires_at FROM offline_files ORDER BY created_at`)
+	rows, err := s.db.Query(`SELECT f.offer_id, f.seq, f.target_uid, f.path, f.size, f.hash, f.sid, f.created_at, f.expires_at,
+		COALESCE(m.from_jid, ''), COALESCE(m.stanza, '')
+		FROM offline_files f
+		LEFT JOIN offline_messages m ON m.seq = f.seq
+		ORDER BY f.created_at`)
 	if err != nil {
 		return nil, err
 	}
@@ -760,7 +931,7 @@ func (s *Store) ListOfflineFiles() ([]OfflineFile, error) {
 	var out []OfflineFile
 	for rows.Next() {
 		var f OfflineFile
-		if err := rows.Scan(&f.OfferID, &f.Seq, &f.TargetUID, &f.Path, &f.Size, &f.Hash, &f.SID, &f.CreatedAt, &f.ExpiresAt); err != nil {
+		if err := rows.Scan(&f.OfferID, &f.Seq, &f.TargetUID, &f.Path, &f.Size, &f.Hash, &f.SID, &f.CreatedAt, &f.ExpiresAt, &f.FromJID, &f.Stanza); err != nil {
 			return nil, err
 		}
 		out = append(out, f)

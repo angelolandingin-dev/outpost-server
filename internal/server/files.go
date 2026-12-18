@@ -40,7 +40,7 @@ func (s *Server) StartFileRelay(ctx context.Context) error {
 			r.Close()
 		case <-r.Done():
 		}
-		s.filesState().cleanupAll()
+		s.cleanupFilesState()
 	}()
 	go func() {
 		ticker := time.NewTicker(time.Minute)
@@ -101,9 +101,19 @@ func (c *Conn) handleSIQ(n, si *xmlstream.Node) bool {
 			c.srv.startServerSend(c, self, off)
 			return true
 		}
-		if pr := st.relayByOffer(iqID); pr != nil {
+		var senderHintUID int64
+		var roomHintKey string
+		if to := strings.TrimSpace(n.Get("to")); to != "" {
+			tbare, _, tdomain, _ := splitJID(to)
+			if isFileConferenceDomain(tdomain, c.srv.cfg.Domain) {
+				roomHintKey = strings.ToLower(tbare)
+			} else if strings.EqualFold(tdomain, c.srv.cfg.Domain) {
+				senderHintUID = numericUserID(tbare)
+			}
+		}
+		if pr := st.relayForAccept(iqID, self.user.ID, senderHintUID, roomHintKey); pr != nil {
 			if pr.isRoom {
-				if rt := st.roomTransferByOfferID(pr.offerID); rt != nil && typ == "result" {
+				if rt := st.roomTransferBySID(pr.senderUID, pr.roomSID); rt != nil && typ == "result" {
 					if rt.markAccepted(self.user.ID) {
 						c.srv.maybePushRoomBytestream(self.user.ID, rt)
 					}
@@ -279,6 +289,7 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 			senderUID:       self.user.ID,
 			senderSessionID: self.sessionID,
 			senderFull:      self.fullJID,
+			targetUID:       targetID,
 			createdAt:       time.Now(),
 		})
 	}
@@ -300,7 +311,7 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 	}
 	if !delivered {
 		if offerID != "" {
-			c.srv.filesState().deleteRelay(offerID)
+			c.srv.filesState().deleteRelay(self.user.ID, offerID)
 		}
 		return c.srv.handleOfflineSIOffer(c, n, si, self, targetUser, bare, sid, hash, fileSize, fileNode)
 	}
@@ -309,8 +320,17 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 
 func (c *Conn) relayRoomSIOffer(n, si *xmlstream.Node, self connSnapshot, roomBare, sid, hash string, fileNode *xmlstream.Node) bool {
 	roomKey := strings.ToLower(roomBare)
-	ok, err := c.srv.st.IsActiveRoomMember(roomKey, self.user.ID)
-	if err != nil || !ok {
+	room, err := c.srv.st.GetRoom(roomKey)
+	if err != nil || room == nil || !room.IsActive {
+		c.replyFileIQError(n, roomBare, "item-not-found", "cancel")
+		return true
+	}
+	role, err := c.srv.st.RoomMemberRole(roomKey, self.user.ID)
+	if err != nil {
+		c.replyFileIQError(n, roomBare, "forbidden", "auth")
+		return true
+	}
+	if room.AdminOnly && role != "O" && role != "A" {
 		c.replyFileIQError(n, roomBare, "forbidden", "auth")
 		return true
 	}
@@ -333,6 +353,10 @@ func (c *Conn) relayRoomSIOffer(n, si *xmlstream.Node, self connSnapshot, roomBa
 		return true
 	}
 	if c.srv.cfg.MaxFileBytes > 0 && fileSize > c.srv.cfg.MaxFileBytes {
+		c.replyFileIQError(n, roomBare, "not-allowed", "cancel")
+		return true
+	}
+	if !c.srv.filesState().roomSpoolAllows(fileSize) {
 		c.replyFileIQError(n, roomBare, "not-allowed", "cancel")
 		return true
 	}
@@ -458,7 +482,7 @@ func (c *Conn) handleByteStreamIQ(n, query *xmlstream.Node, typ string) bool {
 			if c.srv.handlePendingOfflineByStream(c, n, query, self) {
 				return true
 			}
-			if rt := c.srv.filesState().roomTransferBySID(sid); rt != nil && rt.senderUID == self.user.ID {
+			if rt := c.srv.filesState().roomTransferBySID(self.user.ID, sid); rt != nil {
 				c.srv.beginRoomUpload(c, n, self, rt)
 				return true
 			}
@@ -474,8 +498,15 @@ func (c *Conn) handleByteStreamIQ(n, query *xmlstream.Node, typ string) bool {
 	}
 	if isFileConferenceDomain(domain, cfgDomain) {
 		roomKey := strings.ToLower(bare)
-		ok, err := c.srv.st.IsActiveRoomMember(roomKey, self.user.ID)
-		if err != nil || !ok {
+		room, err := c.srv.st.GetRoom(roomKey)
+		if err != nil || room == nil || !room.IsActive {
+			if typ == "set" {
+				c.replyFileIQError(n, bare, "item-not-found", "cancel")
+			}
+			return true
+		}
+		role, err := c.srv.st.RoomMemberRole(roomKey, self.user.ID)
+		if err != nil || (room.AdminOnly && role != "O" && role != "A") {
 			if typ == "set" {
 				c.replyFileIQError(n, bare, "forbidden", "auth")
 			}
@@ -483,7 +514,7 @@ func (c *Conn) handleByteStreamIQ(n, query *xmlstream.Node, typ string) bool {
 		}
 		if typ == "set" && query != nil {
 			if sid := strings.TrimSpace(query.Get("sid")); sid != "" {
-				if rt := c.srv.filesState().roomTransferBySID(sid); rt != nil && rt.senderUID == self.user.ID && rt.roomKey == roomKey {
+				if rt := c.srv.filesState().roomTransferBySID(self.user.ID, sid); rt != nil && rt.roomKey == roomKey {
 					c.srv.beginRoomUpload(c, n, self, rt)
 					return true
 				}

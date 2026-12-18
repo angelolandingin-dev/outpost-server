@@ -1,6 +1,7 @@
 package server
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -1042,5 +1043,196 @@ func TestRoomSeenByMultiReaderLiveAndSync(t *testing.T) {
 	out = histSendDrain(t, bobFresh, `<message type='custom' from='2@a/om2' mt='15' synclog='1' mday='1'/>`)
 	if strings.Contains(out, `readusers=`) {
 		t.Fatalf("reader list leaked to non-author: %q", out)
+	}
+}
+
+func TestMucAdminCannotEscalateOrModifyOwners(t *testing.T) {
+	_, addr, st := startTestServer(t)
+	const roomKey = "escroom@conference.a"
+
+	carolID, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass")
+	if err != nil {
+		t.Fatalf("create carol: %v", err)
+	}
+	alice, _ := mucLoginReady(t, addr, "alice", "alice-pass", "om")
+	bob, _ := mucLoginReady(t, addr, "bob", "bob-pass", "om")
+	_, _ = mucLoginReady(t, addr, "carol", "carol-pass", "om")
+
+	alice.send(`<presence to='escroom@conference.a/Alice' owner='1' chatroom='1' chatroomname='Esc Room'><x xmlns='http://jabber.org/protocol/muc'/></presence>`)
+	_ = mucPingSync(t, alice, "esc_create")
+	if err := st.EnsureRoomMember(roomKey, 2, "A"); err != nil {
+		t.Fatalf("add bob as admin: %v", err)
+	}
+	if err := st.EnsureRoomMember(roomKey, carolID, "M"); err != nil {
+		t.Fatalf("add carol as member: %v", err)
+	}
+
+	assertForbidden := func(id, xml string) {
+		t.Helper()
+		bob.send(xml)
+		resp := mucReadMatch(t, bob, "forbidden "+id, mucIQIDPred(id))
+		if resp.Get("type") != "error" || resp.Child("error") == nil || resp.Child("error").Get("type") != "auth" || !mucNodeHasDescendant(resp, "forbidden") {
+			t.Fatalf("%s: expected auth/forbidden, got %s", id, resp.Serialize())
+		}
+		am, _ := st.GetRoomMember(roomKey, 1)
+		bm, _ := st.GetRoomMember(roomKey, 2)
+		if am == nil || am.Role != "O" || !am.IsActive || bm == nil || bm.Role != "A" || !bm.IsActive {
+			t.Fatalf("%s: roles altered! alice=%+v bob=%+v", id, am, bm)
+		}
+	}
+
+	// 1. Admin attempts self-escalation via empty owners field.
+	assertForbidden("esc_empty", `<iq id='esc_empty' type='set' to='escroom@conference.a'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'>`+
+		`<field var='muc#roomconfig_roomowners'></field>`+
+		`<field var='muc#roomconfig_roomadmins'><value>2@a</value></field>`+
+		`<field var='muc#roomconfig_roommembers'><value>3@a</value></field>`+
+		`</x></query></iq>`)
+
+	// 2. Admin attempts adding self to owners.
+	assertForbidden("esc_add_self", `<iq id='esc_add_self' type='set' to='escroom@conference.a'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'>`+
+		`<field var='muc#roomconfig_roomowners'><value>1@a</value><value>2@a</value></field>`+
+		`<field var='muc#roomconfig_roomadmins'></field>`+
+		`<field var='muc#roomconfig_roommembers'><value>3@a</value></field>`+
+		`</x></query></iq>`)
+
+	// 3. Admin attempts replacing owner with self.
+	assertForbidden("esc_replace_owner", `<iq id='esc_replace_owner' type='set' to='escroom@conference.a'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'>`+
+		`<field var='muc#roomconfig_roomowners'><value>2@a</value></field>`+
+		`<field var='muc#roomconfig_roommembers'><value>1@a</value></field>`+
+		`</x></query></iq>`)
+
+	// 4. Admin attempts demoting owner by listing owner in roomadmins/roommembers without roomowners field.
+	assertForbidden("esc_demote_owner", `<iq id='esc_demote_owner' type='set' to='escroom@conference.a'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'>`+
+		`<field var='muc#roomconfig_roomadmins'><value>2@a</value></field>`+
+		`<field var='muc#roomconfig_roommembers'><value>1@a</value><value>3@a</value></field>`+
+		`</x></query></iq>`)
+
+	// 5. Admin CAN still edit non-owner settings (room name + echoing unchanged owners).
+	bob.send(`<iq id='esc_ok' type='set' to='escroom@conference.a' adminonlychat='1'><query xmlns='http://jabber.org/protocol/muc#owner'><x xmlns='jabber:x:data' type='submit'>` +
+		`<field var='muc#roomconfig_roomname'><value>Admin Edited Room</value></field>` +
+		`<field var='muc#roomconfig_roomowners'><value>1@a</value></field>` +
+		`<field var='muc#roomconfig_roomadmins'><value>2@a</value></field>` +
+		`<field var='muc#roomconfig_roommembers'><value>3@a</value></field>` +
+		`</x></query></iq>`)
+	okRes := mucReadMatch(t, bob, "admin valid edit", mucIQIDPred("esc_ok"))
+	if okRes.Get("type") != "result" {
+		t.Fatalf("admin valid edit failed: %s", okRes.Serialize())
+	}
+	room, _ := st.GetRoom(roomKey)
+	if room == nil || room.Name != "Admin Edited Room" || !room.AdminOnly {
+		t.Fatalf("admin valid edit did not persist: %+v", room)
+	}
+}
+
+func TestMucUnauthorizedReplaceDroppedLiveAndOffline(t *testing.T) {
+	_, addr, st := startTestServer(t)
+	const roomKey = "reproom@conference.a"
+
+	carolID, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass")
+	if err != nil {
+		t.Fatalf("create carol: %v", err)
+	}
+	alice, _ := mucLoginReady(t, addr, "alice", "alice-pass", "om")
+	bob, _ := mucLoginReady(t, addr, "bob", "bob-pass", "om")
+	// Carol stays offline to verify unauthorized <replace> is not queued offline either.
+
+	alice.send(`<presence to='reproom@conference.a/Alice' owner='1' chatroom='1' chatroomname='Rep Room'><x xmlns='http://jabber.org/protocol/muc'/></presence>`)
+	_ = mucPingSync(t, alice, "rep_create")
+	if err := st.EnsureRoomMember(roomKey, 2, "M"); err != nil {
+		t.Fatalf("add bob: %v", err)
+	}
+	if err := st.EnsureRoomMember(roomKey, carolID, "M"); err != nil {
+		t.Fatalf("add carol: %v", err)
+	}
+
+	alice.send(`<message id='rm_orig' to='reproom@conference.a/Alice' type='groupchat' chatroom='1'><body>original text</body></message>`)
+	_ = mucReadMatch(t, bob, "bob sees rm_orig", mucMessageIDPred("rm_orig"))
+	_ = mucPingSync(t, alice, "after_orig")
+	if _, err := st.ClearOfflineMessages(carolID); err != nil {
+		t.Fatalf("clear carol offline: %v", err)
+	}
+
+	// Member Bob attempts unauthorized edit and delete of Alice's message.
+	bob.send(`<message id='rm_bad_edit' to='reproom@conference.a/Bob' type='groupchat' chatroom='1'><body>forged edit</body><replace xmlns='urn:xmpp:message-correct:0' id='rm_orig'/></message>`)
+	bob.send(`<message id='rm_bad_del' to='reproom@conference.a/Bob' type='groupchat' chatroom='1'><body></body><replace xmlns='urn:xmpp:message-correct:0' id='rm_orig'/></message>`)
+	_ = mucPingSync(t, bob, "after_bad_replace")
+
+	aliceNodes := mucPingSync(t, alice, "check_alice_no_replace")
+	if !mucNoMessageWithID(aliceNodes, "rm_bad_edit") || !mucNoMessageWithID(aliceNodes, "rm_bad_del") {
+		t.Fatalf("unauthorized MUC replace was relayed live to Alice: %+v", aliceNodes)
+	}
+	if off, _ := st.ListOffline(carolID); len(off) != 0 {
+		t.Fatalf("unauthorized MUC replace was queued offline for Carol: %+v", off)
+	}
+	row, _ := st.FindMessage("room", roomKey, "rm_orig")
+	if row == nil || row.Body != "original text" || row.IsEdited || row.IsDeleted {
+		t.Fatalf("unauthorized MUC replace modified DB row: %+v", row)
+	}
+
+	// Owner Alice CAN moderate/edit Bob's message (and broadcast works).
+	bob.send(`<message id='rm_bob' to='reproom@conference.a/Bob' type='groupchat' chatroom='1'><body>bob msg</body></message>`)
+	_ = mucReadMatch(t, alice, "alice sees rm_bob", mucMessageIDPred("rm_bob"))
+	alice.send(`<message id='rm_owner_mod' to='reproom@conference.a/Alice' type='groupchat' chatroom='1'><body>moderated</body><replace xmlns='urn:xmpp:message-correct:0' id='rm_bob'/></message>`)
+	gotMod := mucReadMatch(t, bob, "bob sees owner mod", mucMessageIDPred("rm_owner_mod"))
+	if gotMod.Child("body") == nil || gotMod.Child("body").Text != "moderated" {
+		t.Fatalf("owner moderation broadcast unexpected: %s", gotMod.Serialize())
+	}
+}
+
+func TestMucMemberAddAuthAndEventOwnership(t *testing.T) {
+	_, addr, st := startTestServer(t)
+	const roomKey = "authroom@conference.a"
+
+	carolID, err := st.CreateUser(store.User{Username: "carol", DisplayName: "Carol"}, "carol-pass")
+	if err != nil {
+		t.Fatalf("create carol: %v", err)
+	}
+	daveID, err := st.CreateUser(store.User{Username: "dave", DisplayName: "Dave"}, "dave-pass")
+	if err != nil {
+		t.Fatalf("create dave: %v", err)
+	}
+	alice, _ := mucLoginReady(t, addr, "alice", "alice-pass", "om")
+	bob, _ := mucLoginReady(t, addr, "bob", "bob-pass", "om")
+
+	alice.send(`<presence to='authroom@conference.a/Alice' owner='1' chatroom='1' chatroomname='Auth Room'><x xmlns='http://jabber.org/protocol/muc'/></presence>`)
+	_ = mucPingSync(t, alice, "create")
+	if err := st.EnsureRoomMember(roomKey, 2, "M"); err != nil {
+		t.Fatalf("add bob: %v", err)
+	}
+
+	// Plain member Bob cannot add Carol via cmd="113" or Dave via cmd="80".
+	bob.send(fmt.Sprintf(`<message id='madd113' type='custom' to='%s' mt='5' cmd='113'><body>Carol||%d@a</body></message>`, roomKey, carolID))
+	errNode := mucReadMatch(t, bob, "cmd113 forbidden", mucMessageIDPred("madd113"))
+	if errNode.Get("type") != "error" || !strings.Contains(errNode.Serialize(), "forbidden") {
+		t.Fatalf("expected forbidden error on member cmd113, got: %s", errNode.Serialize())
+	}
+	bob.send(fmt.Sprintf(`<message id='madd80' type='custom' to='%s' mt='5' cmd='80'><body>Dave||%d@a</body></message>`, roomKey, daveID))
+	errNode2 := mucReadMatch(t, bob, "cmd80 forbidden", mucMessageIDPred("madd80"))
+	if errNode2.Get("type") != "error" || !strings.Contains(errNode2.Serialize(), "forbidden") {
+		t.Fatalf("expected forbidden error on member cmd80, got: %s", errNode2.Serialize())
+	}
+	if ok, _ := st.IsActiveRoomMember(roomKey, carolID); ok {
+		t.Fatal("plain member cmd113 added carol to room")
+	}
+	if ok, _ := st.IsActiveRoomMember(roomKey, daveID); ok {
+		t.Fatal("plain member cmd80 added dave to room")
+	}
+
+	// Alice sends a room message; Bob (non-author, non-admin) tries <acknowledge/> and nonexistent <voted/> -> must be dropped.
+	alice.send(`<message id='rm_ack_orig' to='authroom@conference.a/Alice' type='groupchat' chatroom='1'><body>hello room</body></message>`)
+	_ = mucReadMatch(t, bob, "bob sees rm_ack_orig", mucMessageIDPred("rm_ack_orig"))
+	_ = mucPingSync(t, alice, "sync_orig")
+
+	bob.send(`<message id='rm_bad_ack' to='authroom@conference.a/Bob' type='groupchat' chatroom='1'><x xmlns='jabber:x:event'><acknowledge/><id>rm_ack_orig</id></x></message>`)
+	bob.send(`<message id='rm_bad_vote' to='authroom@conference.a/Bob' type='groupchat' chatroom='1' vm='2:yes'><x xmlns='jabber:x:event'><voted/><id>nonexistent_id</id></x></message>`)
+	_ = mucPingSync(t, bob, "after_bad_events")
+
+	aliceNodes := mucPingSync(t, alice, "check_alice_no_bad_events")
+	if !mucNoMessageWithID(aliceNodes, "rm_bad_ack") || !mucNoMessageWithID(aliceNodes, "rm_bad_vote") {
+		t.Fatalf("unauthorized room ack/vote was broadcast to alice: %v", aliceNodes)
+	}
+	row, _ := st.FindMessage("room", roomKey, "rm_ack_orig")
+	if row == nil || row.AckRequired {
+		t.Fatalf("non-author acknowledge mutated ack_required: %+v", row)
 	}
 }

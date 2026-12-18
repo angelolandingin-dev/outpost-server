@@ -36,7 +36,12 @@
         </label>
         <label class="field">
           <span>Password</span>
-          <input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="Password" required />
+          <div class="password-field">
+            <input id="loginPass" name="password" type="password" autocomplete="current-password" placeholder="Password" required />
+            <button type="button" class="pw-toggle" data-toggle-pw="loginPass" aria-label="Show password" aria-pressed="false" title="Show password">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
         </label>
         <button id="loginSubmit" type="submit" class="btn btn-primary btn-full">Sign in</button>
       </form>
@@ -55,7 +60,23 @@
         </div>
         <label class="field">
           <span>Password</span>
-          <input id="setupPass" name="password" type="password" autocomplete="new-password" placeholder="Choose a password" required />
+          <div class="password-field">
+            <input id="setupPass" name="password" type="password" autocomplete="new-password" placeholder="Minimum 8 characters" minlength="8" required />
+            <button type="button" class="pw-toggle" data-toggle-pw="setupPass" aria-label="Show password" aria-pressed="false" title="Show password">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <span id="setupPassFeedback" class="field-hint">Minimum 8 characters</span>
+        </label>
+        <label class="field">
+          <span>Confirm password</span>
+          <div class="password-field">
+            <input id="setupPassConfirm" name="confirmPassword" type="password" autocomplete="new-password" placeholder="Re-enter password" minlength="8" required />
+            <button type="button" class="pw-toggle" data-toggle-pw="setupPassConfirm" aria-label="Show confirm password" aria-pressed="false" title="Show confirm password">
+              <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+          <span id="setupConfirmFeedback" class="field-hint hidden"></span>
         </label>
         <div class="field-row">
           <label class="field">
@@ -96,7 +117,10 @@
             <span class="dot" id="serverDot"></span>
             <span id="serverStatusLabel">Running</span>
           </div>
-          <button id="sidebarPowerBtn" type="button" class="btn btn-ghost btn-xs hidden" title="Start or stop server">Stop</button>
+          <div class="server-power-actions">
+            <button id="sidebarRestartBtn" type="button" class="btn btn-ghost btn-xs hidden" title="Restart server">Restart</button>
+            <button id="sidebarPowerBtn" type="button" class="btn btn-ghost btn-xs hidden" title="Start or stop server">Stop</button>
+          </div>
         </div>
       </div>
 
@@ -119,6 +143,10 @@
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
           <span>Sessions</span>
           <span id="navSessionsCount" class="nav-count mono">0</span>
+        </button>
+        <button type="button" class="nav-item" data-view="logs">
+          <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>
+          <span>Logs &amp; Audit</span>
         </button>
         <button type="button" class="nav-item" data-view="settings">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
@@ -145,17 +173,18 @@
         </div>
       </div>
     </aside>
+    <div id="sidebarBackdrop" class="sidebar-backdrop hidden" aria-hidden="true"></div>
 
     <div class="main-wrap">
       <!-- Restart banner (only visible when config changed on a running server) -->
       <div id="restartBanner" class="banner banner-warn hidden" role="status">
-        <span>Listener or TLS settings changed. Restart the server to apply them.</span>
+        <span id="restartBannerText">Listener or TLS settings changed. Restart the server to apply them.</span>
         <button id="restartServerBtn" type="button" class="btn btn-sm btn-primary">Restart server</button>
       </div>
 
       <!-- Mobile header -->
       <header class="mobile-bar">
-        <button id="mobileMenuBtn" type="button" class="icon-btn" aria-label="Toggle navigation">
+        <button id="mobileMenuBtn" type="button" class="icon-btn" aria-label="Toggle navigation" aria-expanded="false" aria-controls="sidebar">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="18" x2="21" y2="18"/></svg>
         </button>
         <span class="brand-title">Outpost Server</span>
@@ -239,7 +268,10 @@
             <div class="panel">
               <div class="panel-head">
                 <h2>Server log</h2>
-                <button id="ovRefreshLogsBtn" type="button" class="btn btn-ghost btn-xs">Refresh</button>
+                <div class="header-actions">
+                  <button type="button" class="btn btn-ghost btn-xs" data-jump="logs">View all</button>
+                  <button id="ovRefreshLogsBtn" type="button" class="btn btn-ghost btn-xs">Refresh</button>
+                </div>
               </div>
               <div id="ovLogTail" class="log-box mono" aria-live="polite"></div>
             </div>
@@ -302,6 +334,11 @@
               <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
               <input id="roomsSearch" type="search" placeholder="Filter by room name or key…" aria-label="Search rooms" />
             </div>
+            <div id="roomsStatusPills" class="pill-group" role="group" aria-label="Filter rooms by status">
+              <button type="button" class="filter-pill active" data-room-status="active">Active</button>
+              <button type="button" class="filter-pill" data-room-status="archived">Archived</button>
+              <button type="button" class="filter-pill" data-room-status="all">All</button>
+            </div>
           </div>
 
           <div class="table-wrap">
@@ -335,7 +372,8 @@
                 <tr>
                   <th>User</th>
                   <th>Full JID</th>
-                  <th>Presence</th>
+                  <th>Status</th>
+                  <th>Joined rooms</th>
                   <th>Transport</th>
                   <th>Remote IP</th>
                   <th>Connected</th>
@@ -350,7 +388,8 @@
             <div class="section-head">
               <h2>Storage &amp; offline queue</h2>
               <div class="header-actions">
-                <button id="purgeFilesBtn" type="button" class="btn btn-ghost btn-sm">Purge offline files</button>
+                <button id="purgeExpiredFilesBtn" type="button" class="btn btn-ghost btn-sm">Purge expired</button>
+                <button id="purgeAllFilesBtn" type="button" class="btn btn-ghost btn-sm">Purge all</button>
                 <button id="clearOfflineMsgsBtn" type="button" class="btn btn-ghost btn-sm">Clear offline queue</button>
               </div>
             </div>
@@ -369,6 +408,10 @@
                 <span id="storPhotosBytes" class="stat-v mono">0 B</span>
               </div>
               <div class="stat-cell">
+                <span class="stat-k">Temp / ZIPs</span>
+                <span id="storTmpBytes" class="stat-v mono">0 B</span>
+              </div>
+              <div class="stat-cell">
                 <span class="stat-k">Queued stanzas</span>
                 <span id="storQueuedMsgs" class="stat-v mono">0</span>
               </div>
@@ -379,14 +422,48 @@
                 <thead>
                   <tr>
                     <th>Recipient</th>
+                    <th>Sender</th>
+                    <th>Filename</th>
                     <th>Offer ID</th>
                     <th>Size</th>
                     <th>Expires</th>
+                    <th class="col-right">Action</th>
                   </tr>
                 </thead>
                 <tbody id="offlineFilesBody"></tbody>
               </table>
             </div>
+          </div>
+        </section>
+
+        <!-- VIEW: LOGS & AUDIT -->
+        <section id="view-logs" class="view hidden">
+          <div class="view-header">
+            <h1>Logs &amp; Audit</h1>
+            <div class="header-actions">
+              <button id="logsCopyBtn" type="button" class="btn btn-ghost btn-sm">Copy</button>
+              <button id="logsExportBtn" type="button" class="btn btn-ghost btn-sm">Export .log</button>
+              <button id="logsRefreshBtn" type="button" class="btn btn-secondary btn-sm">Refresh</button>
+            </div>
+          </div>
+
+          <div class="toolbar">
+            <div id="logsLevelPills" class="pill-group" role="group" aria-label="Filter log level">
+              <button type="button" class="filter-pill active" data-log-level="all">All</button>
+              <button type="button" class="filter-pill" data-log-level="audit">Audit</button>
+              <button type="button" class="filter-pill" data-log-level="warn">Warn</button>
+              <button type="button" class="filter-pill" data-log-level="error">Error</button>
+              <button type="button" class="filter-pill" data-log-level="info">Info</button>
+            </div>
+            <div class="search-wrap">
+              <svg class="icon search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+              <input id="logsSearch" type="search" placeholder="Search log messages…" aria-label="Search logs" />
+            </div>
+            <span id="logsCountLabel" class="muted mono logs-count">0 entries</span>
+          </div>
+
+          <div class="panel panel-logs">
+            <div id="logsFullBox" class="log-box log-box-full mono" aria-live="polite"></div>
           </div>
         </section>
 
@@ -413,20 +490,24 @@
                 <label class="field">
                   <span>XMPP listen address</span>
                   <input id="cfgListen" type="text" class="mono" placeholder="0.0.0.0:15121" />
+                  <span id="cfgListenErr" class="field-hint field-error hidden"></span>
                 </label>
                 <label class="field">
                   <span>Web admin listen address</span>
                   <input id="cfgAdminListen" type="text" class="mono" placeholder="127.0.0.1:15123" />
+                  <span id="cfgAdminListenErr" class="field-hint field-error hidden"></span>
                 </label>
               </div>
               <div class="field-row">
                 <label class="field">
                   <span>File relay (TLS)</span>
                   <input id="cfgRelayTLS" type="text" class="mono" placeholder="0.0.0.0:15122" />
+                  <span id="cfgRelayTLSErr" class="field-hint field-error hidden"></span>
                 </label>
                 <label class="field">
                   <span>File relay (plain)</span>
                   <input id="cfgRelayPlain" type="text" class="mono" placeholder="0.0.0.0:15135" />
+                  <span id="cfgRelayPlainErr" class="field-hint field-error hidden"></span>
                 </label>
               </div>
               <label class="field">
@@ -439,12 +520,23 @@
               <legend>Security &amp; TLS</legend>
               <div class="check-stack">
                 <label class="check-row">
-                  <input id="cfgNoTLS" type="checkbox" />
-                  <span>Disable STARTTLS</span>
+                  <input id="cfgAdminTLS" type="checkbox" />
+                  <span>Enable HTTPS for Web Admin</span>
                 </label>
-                <label class="check-row">
-                  <input id="cfgRequireTLS" type="checkbox" />
-                  <span>Require STARTTLS on loopback</span>
+                <div id="adminTlsWarning" class="alert alert-warn hidden" role="status">
+                  Web Admin is bound to a non-loopback address without HTTPS. Enable HTTPS or bind to <code class="mono">127.0.0.1</code> to protect admin credentials.
+                </div>
+                <label id="allowPlaintextAdminRow" class="check-row hidden">
+                  <input id="cfgAllowPlaintextAdmin" type="checkbox" />
+                  <span>Allow plaintext HTTP Web Admin on non-loopback addresses</span>
+                </label>
+                <label class="field">
+                  <span>STARTTLS mode</span>
+                  <select id="cfgStartTLSMode" aria-label="STARTTLS mode">
+                    <option value="auto">Auto (advertise STARTTLS, optional on loopback)</option>
+                    <option value="required">Required (enforce STARTTLS on all connections)</option>
+                    <option value="disabled">Disabled (plaintext only, no STARTTLS)</option>
+                  </select>
                 </label>
                 <label class="check-row">
                   <input id="cfgAllowInsecure" type="checkbox" />
@@ -470,6 +562,7 @@
                 <dl class="cert-grid">
                   <div><dt>Subject</dt><dd id="tlsSubject" class="mono">—</dd></div>
                   <div><dt>Expires</dt><dd id="tlsExpiry" class="mono">—</dd></div>
+                  <div id="tlsSansRow" class="span-2 hidden"><dt>SANs</dt><dd id="tlsSans" class="mono break-all">—</dd></div>
                   <div class="span-2"><dt>SHA-256</dt><dd id="tlsFingerprint" class="mono break-all">—</dd></div>
                 </dl>
               </div>
@@ -481,10 +574,12 @@
                 <label class="field">
                   <span>Max file size (MiB)</span>
                   <input id="cfgMaxFileMB" type="number" min="1" max="4096" />
+                  <span id="cfgMaxFileErr" class="field-hint field-error hidden"></span>
                 </label>
                 <label class="field">
                   <span>Max photo size (MiB)</span>
                   <input id="cfgMaxPhotoMB" type="number" min="1" max="100" />
+                  <span id="cfgMaxPhotoErr" class="field-hint field-error hidden"></span>
                 </label>
               </div>
               <label class="check-row">
@@ -574,6 +669,19 @@
     </div>
     <div id="drawerBody" class="drawer-body"></div>
   </aside>
+
+  <!-- In-app Confirmation Modal -->
+  <div id="confirmModalBackdrop" class="modal-backdrop hidden" aria-hidden="true"></div>
+  <div id="confirmModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="confirmModalTitle" aria-describedby="confirmModalMessage">
+    <div class="modal-card">
+      <h2 id="confirmModalTitle">Confirm action</h2>
+      <p id="confirmModalMessage" class="muted"></p>
+      <div class="modal-actions">
+        <button id="confirmModalCancel" type="button" class="btn btn-ghost btn-sm">Cancel</button>
+        <button id="confirmModalConfirm" type="button" class="btn btn-primary btn-sm">Confirm</button>
+      </div>
+    </div>
+  </div>
 
   <!-- Toast notifications -->
   <div id="toastStack" class="toast-stack" aria-live="polite" aria-atomic="true"></div>

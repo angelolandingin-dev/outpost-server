@@ -189,3 +189,29 @@ func TestSizeAndDepthLimits(t *testing.T) {
 		t.Fatalf("deep stanza err = %v, want ErrMaxDepth", err)
 	}
 }
+
+func TestReaderSkipLimitAndCharDataBuilder(t *testing.T) {
+	// Excessive consecutive whitespace before a stanza must fail cleanly.
+	spaces := strings.Repeat(" ", MaxSkipBytes+10) + "<message/>"
+	if _, err := NewReader(strings.NewReader(spaces)).Next(); !errors.Is(err, ErrSkipLimitExceeded) {
+		t.Fatalf("excessive whitespace err = %v, want ErrSkipLimitExceeded", err)
+	}
+
+	// Excessive repeated comments before a stanza must also hit ErrSkipLimitExceeded.
+	comment := "<!--" + strings.Repeat("c", 1024) + "-->"
+	manyComments := strings.Repeat(comment, (MaxSkipBytes/len(comment))+2) + "<message/>"
+	if _, err := NewReader(strings.NewReader(manyComments)).Next(); !errors.Is(err, ErrSkipLimitExceeded) {
+		t.Fatalf("excessive comments err = %v, want ErrSkipLimitExceeded", err)
+	}
+
+	// Many CharData chunks assemble cleanly via strings.Builder.
+	chunks := strings.Repeat("ab&amp;", 2000)
+	node, err := Parse("<message><body>" + chunks + "</body></message>")
+	if err != nil {
+		t.Fatalf("Parse chunked CharData: %v", err)
+	}
+	want := strings.Repeat("ab&", 2000)
+	if got := node.Child("body").Text; got != want {
+		t.Fatalf("chunked body len = %d, want %d", len(got), len(want))
+	}
+}

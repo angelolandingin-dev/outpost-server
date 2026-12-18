@@ -1212,3 +1212,123 @@ func TestRelayRejectsUnregisteredHash(t *testing.T) {
 		t.Fatalf("registered hash rejected: %v", err)
 	}
 }
+
+func TestRoomPhotoUploadAndFileOfferAdminOnlyAndScopedKeys(t *testing.T) {
+	srv, addr, st := startFileTestServer(t, func(cfg *config.Config) {
+		cfg.MaxPhotoBytes = 4096
+	})
+	roomKey := "restricted@conference.a"
+	if err := st.PutRoomRecord(store.Room{Key: roomKey, Name: "Restricted", AdminOnly: true, CreatedBy: 1, IsActive: true, AllowLeave: true}); err != nil {
+		t.Fatalf("PutRoomRecord: %v", err)
+	}
+	if err := st.PutRoomMemberRecord(store.RoomMember{RoomKey: roomKey, UserID: 1, Role: "O", IsActive: true, Notify: true}); err != nil {
+		t.Fatalf("member alice: %v", err)
+	}
+	if err := st.PutRoomMemberRecord(store.RoomMember{RoomKey: roomKey, UserID: 2, Role: "M", IsActive: true, Notify: true}); err != nil {
+		t.Fatalf("member bob: %v", err)
+	}
+	alice, aliceJID := loginFileClient(t, srv, addr, "alice", "alice-pass", "om", false)
+	bob, bobJID := loginFileClient(t, srv, addr, "bob", "bob-pass", "om", false)
+
+	// 1. Plain member Bob cannot upload a room photo.
+	bob.send(fmt.Sprintf(
+		`<iq id='rp_member_forbid' type='set' to='%s' from='%s' hash='%s' silent='true' uploadroomprofile='1'>`+
+			`<si xmlns='http://jabber.org/protocol/si' id='rp_m1' profile='http://jabber.org/protocol/si/profile/file-transfer'>`+
+			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='C2.jpg' size='16'/></si></iq>`,
+		roomKey, bobJID, testSHA1Hex("rp_m1"),
+	))
+	bobResp := bob.readUntil("</iq>")
+	if !strings.Contains(bobResp, `type="error"`) || !strings.Contains(bobResp, "forbidden") {
+		t.Fatalf("expected forbidden for member room photo upload, got: %q", bobResp)
+	}
+
+	// 2. Plain member Bob cannot send a file offer into an AdminOnly room.
+	bob.send(fmt.Sprintf(
+		`<iq id='si_room_forbid' type='set' to='%s' from='%s' hash='%s'>`+
+			`<si xmlns='http://jabber.org/protocol/si' id='rf_m1' profile='http://jabber.org/protocol/si/profile/file-transfer'>`+
+			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='doc.txt' size='10'/></si></iq>`,
+		roomKey, bobJID, testSHA1Hex("rf_m1"),
+	))
+	bobFileErr := bob.readUntil("</iq>")
+	if !strings.Contains(bobFileErr, `type="error"`) || !strings.Contains(bobFileErr, "forbidden") {
+		t.Fatalf("expected forbidden for member file offer in AdminOnly room, got: %q", bobFileErr)
+	}
+
+	// 3. Owner Alice CAN send a file offer in the AdminOnly room.
+	alice.send(fmt.Sprintf(
+		`<iq id='si_room_ok' type='set' to='%s' from='%s' hash='%s'>`+
+			`<si xmlns='http://jabber.org/protocol/si' id='rf_a1' profile='http://jabber.org/protocol/si/profile/file-transfer'>`+
+			`<file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='doc.txt' size='10'/></si></iq>`,
+		roomKey, aliceJID, testSHA1Hex("rf_a1"),
+	))
+	aliceAck := alice.readUntil("/>")
+	if !strings.Contains(aliceAck, `type="result"`) || !strings.Contains(aliceAck, `id="si_room_ok"`) {
+		t.Fatalf("owner room file offer rejected: %q", aliceAck)
+	}
+	_ = bob.readUntil("</iq>")
+
+	// 4. Scoped pendingRelay and roomTransfer keys: two different senders using
+	// identical offerID / sid do NOT overwrite each other.
+	fst := srv.filesState()
+	fst.addRelay(&pendingRelay{offerID: "shared_id", senderUID: 1, targetUID: 2, senderFull: aliceJID, createdAt: time.Now()})
+	fst.addRelay(&pendingRelay{offerID: "shared_id", senderUID: 2, targetUID: 1, senderFull: bobJID, createdAt: time.Now()})
+	prForBob := fst.relayForAccept("shared_id", 2, 1, "")
+	prForAlice := fst.relayForAccept("shared_id", 1, 2, "")
+	if prForBob == nil || prForBob.senderUID != 1 || prForAlice == nil || prForAlice.senderUID != 2 {
+		t.Fatalf("scoped pendingRelay collision: prForBob=%+v prForAlice=%+v", prForBob, prForAlice)
+	}
+
+	rt1 := &roomTransfer{sid: "dup_sid", senderUID: 1, roomKey: roomKey}
+	rt2 := &roomTransfer{sid: "dup_sid", senderUID: 2, roomKey: roomKey}
+	fst.addRoomTransfer(rt1)
+	fst.addRoomTransfer(rt2)
+	if fst.roomTransferBySID(1, "dup_sid") != rt1 || fst.roomTransferBySID(2, "dup_sid") != rt2 {
+		t.Fatal("roomTransfer map collided across distinct senderUIDs")
+	}
+}
+
+func TestOrphanPhotoZipCleanupQuotasAndStateEviction(t *testing.T) {
+	oldRoomQuota := roomSpoolQuota
+	roomSpoolQuota = 32
+	t.Cleanup(func() { roomSpoolQuota = oldRoomQuota })
+
+	srv, _, _ := startFileTestServer(t, nil)
+	dataDir := srv.Config().ResolveDataDir()
+
+	// Create a crash-orphaned tmp/photos-*.zip file and verify loadOfflineFileOffers sweeps it.
+	tmpDir := filepath.Join(dataDir, "tmp")
+	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll tmp: %v", err)
+	}
+	orphanZip := filepath.Join(tmpDir, "photos-crash-orphan.zip")
+	if err := os.WriteFile(orphanZip, []byte("stale zip"), 0o600); err != nil {
+		t.Fatalf("write orphan zip: %v", err)
+	}
+	srv.loadOfflineFileOffers()
+	if _, err := os.Stat(orphanZip); !os.IsNotExist(err) {
+		t.Fatalf("expected crash-orphaned photo zip deleted on startup, stat err=%v", err)
+	}
+
+	// Streaming room spool quota rejects reservations exceeding roomSpoolQuota before writing.
+	rt1 := &roomTransfer{sid: "s1", senderUID: 1, size: 24}
+	rt2 := &roomTransfer{sid: "s2", senderUID: 2, size: 16}
+	fst := srv.filesState()
+	if !fst.tryReserveRoomSpool(rt1, 24) {
+		t.Fatal("first room spool reservation within quota failed")
+	}
+	if fst.tryReserveRoomSpool(rt2, 16) {
+		t.Fatal("second room spool reservation exceeded quota but was allowed")
+	}
+	fst.releaseRoomSpool(rt1)
+	if !fst.tryReserveRoomSpool(rt2, 16) {
+		t.Fatal("room spool reservation after release failed")
+	}
+
+	// Shutdown removes the server entry from serverFileStates.
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(ctx)
+	if _, exists := serverFileStates.Load(srv); exists {
+		t.Fatal("serverFileStates entry leaked after Server.Shutdown")
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -22,7 +23,7 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 )
 
-var programVersion = "0.4.1"
+var programVersion = config.Version
 
 var valueFlagsBeforeCmd = map[string]bool{
 	"config":           true,
@@ -75,6 +76,8 @@ func main() {
 	switch cmd {
 	case "serve":
 		err = cmdServe(args)
+	case "service":
+		err = cmdService(args)
 	case "adduser":
 		err = cmdAddUser(args)
 	case "passwd":
@@ -84,7 +87,7 @@ func main() {
 	case "version":
 		fmt.Println("outpost-server", programVersion)
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q\nusage: outpost-server [serve|adduser|passwd|listusers|version] [flags]\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q\nusage: outpost-server [serve|service|adduser|passwd|listusers|version] [flags]\n", cmd)
 		os.Exit(2)
 	}
 	if err != nil {
@@ -113,23 +116,48 @@ func resolvePassword(flagVal string, fromStdin bool, in io.Reader, promptOut io.
 }
 
 func cmdServe(args []string) error {
+	// If invoked with -service or launched under the Windows Service Control
+	// Manager, delegate to the Windows service lifecycle wrapper.
+	for _, a := range args {
+		if a == "-service" || a == "--service" {
+			filtered := make([]string, 0, len(args)-1)
+			for _, x := range args {
+				if x != "-service" && x != "--service" {
+					filtered = append(filtered, x)
+				}
+			}
+			return cmdService(filtered)
+		}
+	}
+	if isWindowsService() {
+		return cmdService(args)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	return runServe(ctx, args)
+}
+
+func runServe(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	cfgPath := fs.String("config", "", "path to config.json")
-	listen := fs.String("listen", "", "override listen address (default 127.0.0.1:15121)")
+	listen := fs.String("listen", "", "override listen address (default 0.0.0.0:15121)")
 	dataDir := fs.String("data", "", "override data directory")
 	tlsCert := fs.String("tls-cert", "", "path to TLS certificate PEM file")
 	tlsKey := fs.String("tls-key", "", "path to TLS private key PEM file")
 	noTLS := fs.Bool("no-tls", false, "disable STARTTLS")
 	requireTLS := fs.Bool("require-tls", false, "require STARTTLS before SASL PLAIN even on loopback")
 	allowInsecureRemote := fs.Bool("allow-insecure-remote", false, "allow plaintext SASL PLAIN on non-loopback binds")
-	relayListen := fs.String("relay-listen", "", "plain file relay listen address (default 127.0.0.1:15135)")
+	relayListen := fs.String("relay-listen", "", "plain file relay listen address (default 0.0.0.0:15135)")
 	relayTLSListen := fs.String("relay-tls-listen", "", "TLS file relay listen address (default 0.0.0.0:15122)")
 	publicHost := fs.String("public-host", "", "host advertised in streamhost/disco results (default derived from connection IP)")
 	maxFileBytes := fs.Int64("max-file-bytes", 0, "max file transfer size in bytes (default 104857600)")
 	maxPhotoBytes := fs.Int64("max-photo-bytes", 0, "max profile/room photo size in bytes (default 5242880)")
 	noRelay := fs.Bool("no-relay", false, "disable the file relay listeners")
 	adminListen := fs.String("admin-listen", "", "admin web UI HTTP listen address (default 127.0.0.1:15123)")
+	adminTLS := fs.Bool("admin-tls", false, "serve admin web UI over HTTPS using the server TLS certificate")
+	allowPlaintextAdmin := fs.Bool("allow-plaintext-admin", false, "allow plain HTTP admin web UI on non-loopback addresses")
 	noAdmin := fs.Bool("no-admin", false, "disable the embedded admin web UI HTTP server")
+	_ = fs.Bool("service", false, "run under the Windows Service Control Manager")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -183,6 +211,12 @@ func cmdServe(args []string) error {
 	if *adminListen != "" {
 		cfg.AdminListen = *adminListen
 	}
+	if *adminTLS {
+		cfg.AdminTLS = true
+	}
+	if *allowPlaintextAdmin {
+		cfg.AllowPlaintextAdmin = true
+	}
 	if *noAdmin {
 		cfg.NoAdmin = true
 	}
@@ -190,8 +224,14 @@ func cmdServe(args []string) error {
 	if cfg.NoTLS && cfg.RequireTLS {
 		return errors.New("cannot combine -no-tls with -require-tls")
 	}
+	if cfg.AdminTLS && cfg.NoTLS {
+		return errors.New("cannot combine -admin-tls with -no-tls")
+	}
 	if cfg.NoTLS && !config.IsLoopbackAddr(cfg.Listen) && !cfg.AllowInsecureRemote {
 		return errors.New("refusing non-loopback bind with -no-tls without -allow-insecure-remote")
+	}
+	if !cfg.NoAdmin && !cfg.AdminTLS && !config.IsLoopbackAddr(cfg.AdminListen) && !cfg.AllowPlaintextAdmin && !cfg.AllowInsecureRemote {
+		return errors.New("refusing non-loopback plain HTTP admin bind without -admin-tls or -allow-plaintext-admin")
 	}
 
 	st, err := store.Open(cfg.DBPath())
@@ -205,16 +245,27 @@ func cmdServe(args []string) error {
 		return err
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	var adminSrv *http.Server
 	if !cfg.NoAdmin {
 		adminHandler := admin.NewHandler(admin.Options{
 			Version:    programVersion,
 			Controller: ctrl,
 		})
-		adminLn, srv, err := admin.StartHTTPServer(ctx, cfg.AdminListen, adminHandler)
+		var adminTLSCfg *tls.Config
+		if cfg.AdminTLS {
+			tc, err := ctrl.TLSConfig()
+			if err != nil || tc == nil {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_ = ctrl.Stop(shutCtx)
+				cancel()
+				if err != nil {
+					return fmt.Errorf("admin TLS init: %w", err)
+				}
+				return errors.New("admin TLS requested but no TLS certificate is available")
+			}
+			adminTLSCfg = tc
+		}
+		adminLn, srv, err := admin.StartHTTPServerWithTLS(ctx, cfg.AdminListen, adminHandler, adminTLSCfg)
 		if err != nil {
 			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = ctrl.Stop(shutCtx)
@@ -222,7 +273,11 @@ func cmdServe(args []string) error {
 			return fmt.Errorf("admin web UI listen %s: %w", cfg.AdminListen, err)
 		}
 		adminSrv = srv
-		ctrl.Logf("info", "admin web UI listening on http://%s", adminLn.Addr().String())
+		scheme := "http"
+		if adminTLSCfg != nil {
+			scheme = "https"
+		}
+		ctrl.Logf("info", "admin web UI listening on %s://%s", scheme, adminLn.Addr().String())
 	}
 
 	<-ctx.Done()

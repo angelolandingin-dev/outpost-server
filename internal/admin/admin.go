@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -26,17 +27,22 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/server"
 	"github.com/angelolandingin-dev/outpost-server/internal/store"
 	"github.com/angelolandingin-dev/outpost-server/internal/updater"
+	"github.com/angelolandingin-dev/outpost-server/internal/xmlstream"
 )
 
 const (
-	sessionCookieName = "outpost_admin_session"
-	sessionTTL        = 24 * time.Hour
-	csrfHeaderName    = "X-Requested-With"
-	csrfHeaderValue   = "outpost-admin"
-	desktopHeaderName = "X-Outpost-Desktop-Token"
-	maxJSONBodyBytes  = 1 << 20
-	rateLimitMax      = 10
-	rateLimitWindow   = 5 * time.Minute
+	sessionCookieName   = "outpost_admin_session"
+	sessionTTL          = 24 * time.Hour
+	csrfHeaderName      = "X-Requested-With"
+	csrfHeaderValue     = "outpost-admin"
+	desktopHeaderName   = "X-Outpost-Desktop-Token"
+	maxJSONBodyBytes    = 1 << 20
+	rateLimitMax        = 10
+	rateLimitWindow     = 5 * time.Minute
+	rateLimitMaxEntries = 4096
+	maxActiveSessions   = 1024
+	minAdminPasswordLen = 8
+	adminCSP            = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'"
 )
 
 // Options configures the embedded admin HTTP handler.
@@ -46,6 +52,11 @@ type Options struct {
 	DesktopToken string
 	Updater      *updater.Client
 	ApplyUpdate  func(ctx context.Context, downloadURL string, onProgress func(updater.Progress)) error
+}
+
+type adminSession struct {
+	userID    int64
+	expiresAt time.Time
 }
 
 type handler struct {
@@ -58,8 +69,14 @@ type handler struct {
 	limiter      *loginRateLimiter
 	mux          *http.ServeMux
 
+	setupMu sync.Mutex
+
+	sessionMu sync.Mutex
+	sessions  map[string]adminSession
+
 	updateMu       sync.Mutex
 	updateProgress updater.Progress
+	lastUpdateInfo updater.Info
 }
 
 type authUserDTO struct {
@@ -114,16 +131,23 @@ type diskUsageDTO struct {
 	DBBytes     int64 `json:"dbBytes"`
 	FilesBytes  int64 `json:"filesBytes"`
 	PhotosBytes int64 `json:"photosBytes"`
+	TmpBytes    int64 `json:"tmpBytes"`
+	TmpFiles    int   `json:"tmpFiles"`
 	TotalBytes  int64 `json:"totalBytes"`
 }
 
 type offlineFileDTO struct {
-	OfferID    string `json:"offerId"`
-	TargetUID  int64  `json:"targetUid"`
-	TargetName string `json:"targetName"`
-	Size       int64  `json:"size"`
-	CreatedAt  string `json:"createdAt"`
-	ExpiresAt  string `json:"expiresAt"`
+	ID            string `json:"id"`
+	OfferID       string `json:"offerId"`
+	FileName      string `json:"fileName"`
+	SenderUID     int64  `json:"senderUid"`
+	SenderName    string `json:"senderName"`
+	TargetUID     int64  `json:"targetUid"`
+	TargetName    string `json:"targetName"`
+	RecipientName string `json:"recipientName"`
+	Size          int64  `json:"size"`
+	CreatedAt     string `json:"createdAt"`
+	ExpiresAt     string `json:"expiresAt"`
 }
 
 // NewHandler returns an http.Handler serving the Admin REST API and embedded UI.
@@ -134,7 +158,7 @@ func NewHandler(opts Options) http.Handler {
 	}
 	ver := strings.TrimSpace(opts.Version)
 	if ver == "" {
-		ver = "0.4.1"
+		ver = config.Version
 	}
 	upd := opts.Updater
 	if upd == nil {
@@ -149,15 +173,23 @@ func NewHandler(opts Options) http.Handler {
 		secret:         secret,
 		limiter:        newLoginRateLimiter(rateLimitMax, rateLimitWindow),
 		mux:            http.NewServeMux(),
+		sessions:       make(map[string]adminSession),
 		updateProgress: updater.Progress{Stage: "idle"},
 	}
 	h.registerRoutes()
 	return h
 }
 
-// StartHTTPServer binds listenAddr and serves handler until ctx is cancelled or
-// the returned *http.Server is shut down.
+// StartHTTPServer binds listenAddr and serves handler over plain HTTP until
+// ctx is cancelled or the returned *http.Server is shut down.
 func StartHTTPServer(ctx context.Context, listenAddr string, h http.Handler) (net.Listener, *http.Server, error) {
+	return StartHTTPServerWithTLS(ctx, listenAddr, h, nil)
+}
+
+// StartHTTPServerWithTLS binds listenAddr and serves handler over HTTPS when
+// tlsCfg is non-nil, or plain HTTP otherwise, until ctx is cancelled or the
+// returned *http.Server is shut down.
+func StartHTTPServerWithTLS(ctx context.Context, listenAddr string, h http.Handler, tlsCfg *tls.Config) (net.Listener, *http.Server, error) {
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
 		return nil, nil, err
@@ -165,10 +197,25 @@ func StartHTTPServer(ctx context.Context, listenAddr string, h http.Handler) (ne
 	srv := &http.Server{
 		Handler:           h,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+	if tlsCfg != nil {
+		cloned := tlsCfg.Clone()
+		if cloned.MinVersion < tls.VersionTLS12 {
+			cloned.MinVersion = tls.VersionTLS12
+		}
+		srv.TLSConfig = cloned
+	}
 	go func() {
-		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		var serveErr error
+		if srv.TLSConfig != nil {
+			serveErr = srv.ServeTLS(ln, "", "")
+		} else {
+			serveErr = srv.Serve(ln)
+		}
+		if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			// Listener closed or fatal accept error; caller owns lifecycle logging.
 		}
 	}()
@@ -202,12 +249,14 @@ func (h *handler) registerRoutes() {
 	h.mux.HandleFunc("PUT /api/users/{id}", h.requireAuth(h.handleUpdateUser))
 	h.mux.HandleFunc("POST /api/users/{id}/password", h.requireAuth(h.handleResetPassword))
 	h.mux.HandleFunc("POST /api/users/{id}/kick", h.requireAuth(h.handleKickUser))
+	h.mux.HandleFunc("POST /api/users/{id}/clear-offline-messages", h.requireAuth(h.handleClearUserOfflineMessages))
 	h.mux.HandleFunc("DELETE /api/users/{id}", h.requireAuth(h.handleDeleteUser))
 
 	h.mux.HandleFunc("GET /api/rooms", h.requireAuth(h.handleListRooms))
 	h.mux.HandleFunc("POST /api/rooms", h.requireAuth(h.handleCreateRoom))
 	h.mux.HandleFunc("GET /api/rooms/{key}", h.requireAuth(h.handleGetRoom))
 	h.mux.HandleFunc("PUT /api/rooms/{key}", h.requireAuth(h.handleUpdateRoom))
+	h.mux.HandleFunc("POST /api/rooms/{key}/unarchive", h.requireAuth(h.handleUnarchiveRoom))
 	h.mux.HandleFunc("DELETE /api/rooms/{key}", h.requireAuth(h.handleDeleteRoom))
 
 	h.mux.HandleFunc("GET /api/sessions", h.requireAuth(h.handleListSessions))
@@ -215,6 +264,7 @@ func (h *handler) registerRoutes() {
 
 	h.mux.HandleFunc("GET /api/storage", h.requireAuth(h.handleStorage))
 	h.mux.HandleFunc("POST /api/storage/purge-offline-files", h.requireAuth(h.handlePurgeOfflineFiles))
+	h.mux.HandleFunc("DELETE /api/storage/offline-files/{id}", h.requireAuth(h.handleDeleteOfflineFile))
 	h.mux.HandleFunc("POST /api/storage/clear-offline-messages", h.requireAuth(h.handleClearOfflineMessages))
 
 	h.mux.HandleFunc("GET /api/config", h.requireAuth(h.handleGetConfig))
@@ -236,6 +286,7 @@ func (h *handler) registerRoutes() {
 }
 
 func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Security-Policy", adminCSP)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
 	w.Header().Set("Referrer-Policy", "no-referrer")
@@ -295,7 +346,7 @@ func (h *handler) resolveAuth(r *http.Request) (user *store.User, desktopMode bo
 		}
 		return adminUser, true, false, nil
 	}
-	uid, ok := h.verifySessionCookie(r)
+	uid, _, ok := h.verifySessionCookie(r)
 	if !ok {
 		return nil, false, false, nil
 	}
@@ -326,11 +377,34 @@ func (h *handler) requireAuth(next authedHandlerFunc) http.HandlerFunc {
 	}
 }
 
-func (h *handler) issueSessionCookie(w http.ResponseWriter, uid int64) {
-	exp := time.Now().UTC().Add(sessionTTL).Unix()
-	nonceBytes := make([]byte, 12)
-	_, _ = rand.Read(nonceBytes)
-	payload := strconv.FormatInt(uid, 10) + "|" + strconv.FormatInt(exp, 10) + "|" + hex.EncodeToString(nonceBytes)
+func (h *handler) issueSessionCookie(w http.ResponseWriter, r *http.Request, uid int64) {
+	now := time.Now().UTC()
+	exp := now.Add(sessionTTL)
+	sidBytes := make([]byte, 16)
+	if _, err := rand.Read(sidBytes); err != nil {
+		panic("admin session id: " + err.Error())
+	}
+	sid := hex.EncodeToString(sidBytes)
+
+	h.sessionMu.Lock()
+	h.pruneSessionsLocked(now)
+	if len(h.sessions) >= maxActiveSessions {
+		var oldestSID string
+		var oldestExp time.Time
+		for k, s := range h.sessions {
+			if oldestSID == "" || s.expiresAt.Before(oldestExp) {
+				oldestSID = k
+				oldestExp = s.expiresAt
+			}
+		}
+		if oldestSID != "" {
+			delete(h.sessions, oldestSID)
+		}
+	}
+	h.sessions[sid] = adminSession{userID: uid, expiresAt: exp}
+	h.sessionMu.Unlock()
+
+	payload := strconv.FormatInt(uid, 10) + "|" + strconv.FormatInt(exp.Unix(), 10) + "|" + sid
 	encPayload := base64.RawURLEncoding.EncodeToString([]byte(payload))
 	mac := h.signPayload(encPayload)
 	val := encPayload + "." + base64.RawURLEncoding.EncodeToString(mac)
@@ -339,17 +413,49 @@ func (h *handler) issueSessionCookie(w http.ResponseWriter, uid int64) {
 		Value:    val,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   r != nil && r.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
 }
 
-func (h *handler) clearSessionCookie(w http.ResponseWriter) {
+func (h *handler) pruneSessionsLocked(now time.Time) {
+	for k, s := range h.sessions {
+		if !now.Before(s.expiresAt) {
+			delete(h.sessions, k)
+		}
+	}
+}
+
+func (h *handler) revokeSession(sid string) {
+	if sid == "" {
+		return
+	}
+	h.sessionMu.Lock()
+	delete(h.sessions, sid)
+	h.sessionMu.Unlock()
+}
+
+func (h *handler) revokeUserSessions(uid int64) {
+	if uid <= 0 {
+		return
+	}
+	h.sessionMu.Lock()
+	for k, s := range h.sessions {
+		if s.userID == uid {
+			delete(h.sessions, k)
+		}
+	}
+	h.sessionMu.Unlock()
+}
+
+func (h *handler) clearSessionCookie(w http.ResponseWriter, r *http.Request) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookieName,
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   r != nil && r.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
 		MaxAge:   -1,
 	})
@@ -361,40 +467,66 @@ func (h *handler) signPayload(encPayload string) []byte {
 	return mac.Sum(nil)
 }
 
-func (h *handler) verifySessionCookie(r *http.Request) (int64, bool) {
+func (h *handler) verifySessionCookie(r *http.Request) (int64, string, bool) {
 	c, err := r.Cookie(sessionCookieName)
 	if err != nil || c == nil || c.Value == "" {
-		return 0, false
+		return 0, "", false
 	}
 	encPayload, encSig, ok := strings.Cut(c.Value, ".")
 	if !ok || encPayload == "" || encSig == "" {
-		return 0, false
+		return 0, "", false
 	}
 	gotSig, err := base64.RawURLEncoding.DecodeString(encSig)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 	wantSig := h.signPayload(encPayload)
 	if !hmac.Equal(gotSig, wantSig) {
-		return 0, false
+		return 0, "", false
 	}
 	rawPayload, err := base64.RawURLEncoding.DecodeString(encPayload)
 	if err != nil {
-		return 0, false
+		return 0, "", false
 	}
 	parts := strings.Split(string(rawPayload), "|")
 	if len(parts) != 3 {
-		return 0, false
+		return 0, "", false
 	}
 	uid, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil || uid <= 0 {
-		return 0, false
+		return 0, "", false
 	}
 	exp, err := strconv.ParseInt(parts[1], 10, 64)
-	if err != nil || time.Now().UTC().Unix() >= exp {
-		return 0, false
+	now := time.Now().UTC()
+	if err != nil || now.Unix() >= exp {
+		return 0, "", false
 	}
-	return uid, true
+	sid := parts[2]
+	if sid == "" {
+		return 0, "", false
+	}
+	h.sessionMu.Lock()
+	sess, exists := h.sessions[sid]
+	if !exists || sess.userID != uid || !now.Before(sess.expiresAt) {
+		if exists && !now.Before(sess.expiresAt) {
+			delete(h.sessions, sid)
+		}
+		h.sessionMu.Unlock()
+		return 0, "", false
+	}
+	h.sessionMu.Unlock()
+	return uid, sid, true
+}
+
+func (h *handler) audit(actor *store.User, format string, args ...any) {
+	who := "system"
+	if actor != nil {
+		who = actor.Username + "(" + strconv.FormatInt(actor.ID, 10) + ")"
+	}
+	allArgs := make([]any, 0, len(args)+1)
+	allArgs = append(allArgs, who)
+	allArgs = append(allArgs, args...)
+	h.ctrl.Logf("audit", "[audit] actor=%s "+format, allArgs...)
 }
 
 func (h *handler) toAuthUserDTO(u *store.User) *authUserDTO {
@@ -432,16 +564,6 @@ func (h *handler) handleAuthState(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
-	st := h.ctrl.Store()
-	hasAdmin, err := st.HasAdminUser()
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	if hasAdmin {
-		writeError(w, http.StatusConflict, "administrator account already configured")
-		return
-	}
 	var req struct {
 		Username    string `json:"username"`
 		DisplayName string `json:"displayName"`
@@ -453,13 +575,27 @@ func (h *handler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	h.setupMu.Lock()
+	defer h.setupMu.Unlock()
+
+	st := h.ctrl.Store()
+	hasAdmin, err := st.HasAdminUser()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if hasAdmin {
+		writeError(w, http.StatusConflict, "administrator account already configured")
+		return
+	}
 	req.Username = strings.TrimSpace(req.Username)
 	if req.Username == "" {
 		writeError(w, http.StatusBadRequest, "username is required")
 		return
 	}
-	if req.Password == "" {
-		writeError(w, http.StatusBadRequest, "password is required")
+	if len(req.Password) < minAdminPasswordLen {
+		writeError(w, http.StatusBadRequest, "password must be at least 8 characters")
 		return
 	}
 	displayName := strings.TrimSpace(req.DisplayName)
@@ -492,8 +628,8 @@ func (h *handler) handleAuthSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.issueSessionCookie(w, u.ID)
-	h.ctrl.Logf("info", "initial administrator %q created via admin setup", u.Username)
+	h.issueSessionCookie(w, r, u.ID)
+	h.audit(u, "setup initial administrator %q", u.Username)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"ok":   true,
 		"user": h.toAuthUserDTO(u),
@@ -525,7 +661,7 @@ func (h *handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.limiter.reset(ip)
-	h.issueSessionCookie(w, u.ID)
+	h.issueSessionCookie(w, r, u.ID)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":   true,
 		"user": h.toAuthUserDTO(u),
@@ -533,7 +669,10 @@ func (h *handler) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
-	h.clearSessionCookie(w)
+	if _, sid, ok := h.verifySessionCookie(r); ok {
+		h.revokeSession(sid)
+	}
+	h.clearSessionCookie(w, r)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -571,23 +710,45 @@ func (h *handler) buildStatusResponse() (map[string]any, error) {
 	if groups == nil {
 		groups = []string{}
 	}
+	adminAvailable := !cfg.NoAdmin && strings.TrimSpace(cfg.AdminListen) != ""
+	adminURL := ""
+	if adminAvailable {
+		addr := strings.TrimSpace(cfg.AdminListen)
+		if strings.HasPrefix(addr, ":") {
+			addr = "127.0.0.1" + addr
+		} else if strings.HasPrefix(addr, "0.0.0.0:") {
+			addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+		}
+		scheme := "http"
+		if cfg.AdminTLS {
+			scheme = "https"
+		}
+		adminURL = scheme + "://" + addr + "/"
+	}
 	return map[string]any{
-		"version":          h.version,
-		"companyName":      cfg.CompanyName,
-		"domain":           cfg.Domain,
-		"running":          running,
-		"canControl":       true,
-		"restartRequired":  h.ctrl.RestartRequired(),
-		"xmppListen":       xmppListen,
-		"connectHost":      connectHost,
-		"connectAddresses": connectAddresses,
-		"adminListen":     cfg.AdminListen,
-		"relayEnabled":    !cfg.NoRelay,
-		"relayListen":     cfg.RelayListen,
-		"relayTlsListen":  cfg.RelayTLSListen,
-		"uptimeSeconds":   uptimeSec,
-		"startedAt":       startedAt,
-		"tls":             h.ctrl.TLSInfo(),
+		"version":             h.version,
+		"companyName":         cfg.CompanyName,
+		"domain":              cfg.Domain,
+		"running":             running,
+		"canControl":          true,
+		"restartRequired":     h.ctrl.RestartRequired(),
+		"fullRestartRequired": h.ctrl.FullRestartRequired(),
+		"xmppListen":          xmppListen,
+		"connectHost":         connectHost,
+		"connectAddresses":    connectAddresses,
+		"adminListen":         cfg.AdminListen,
+		"adminTls":            cfg.AdminTLS,
+		"adminTLS":            cfg.AdminTLS,
+		"noAdmin":             cfg.NoAdmin,
+		"adminDisabled":       cfg.NoAdmin,
+		"adminAvailable":      adminAvailable,
+		"adminUrl":            adminURL,
+		"relayEnabled":        !cfg.NoRelay,
+		"relayListen":         cfg.RelayListen,
+		"relayTlsListen":      cfg.RelayTLSListen,
+		"uptimeSeconds":       uptimeSec,
+		"startedAt":           startedAt,
+		"tls":                 h.ctrl.TLSInfo(),
 		"stats": map[string]any{
 			"totalUsers":       stats.TotalUsers,
 			"activeUsers":      stats.ActiveUsers,
@@ -614,11 +775,12 @@ func (h *handler) handleStatus(w http.ResponseWriter, r *http.Request, _ *store.
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *handler) handleServerStart(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleServerStart(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	if err := h.ctrl.Start(); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.audit(adminUser, "server start")
 	resp, err := h.buildStatusResponse()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -627,13 +789,14 @@ func (h *handler) handleServerStart(w http.ResponseWriter, r *http.Request, _ *s
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *handler) handleServerStop(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleServerStop(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	if err := h.ctrl.Stop(ctx); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.audit(adminUser, "server stop")
 	resp, err := h.buildStatusResponse()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -642,13 +805,14 @@ func (h *handler) handleServerStop(w http.ResponseWriter, r *http.Request, _ *st
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (h *handler) handleServerRestart(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleServerRestart(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
 	if err := h.ctrl.Restart(ctx); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.audit(adminUser, "server restart")
 	resp, err := h.buildStatusResponse()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
@@ -711,7 +875,7 @@ func (h *handler) handleListUsers(w http.ResponseWriter, r *http.Request, _ *sto
 	writeJSON(w, http.StatusOK, map[string]any{"users": out})
 }
 
-func (h *handler) handleCreateUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleCreateUser(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	var req struct {
 		Username        string `json:"username"`
 		DisplayName     string `json:"displayName"`
@@ -730,6 +894,10 @@ func (h *handler) handleCreateUser(w http.ResponseWriter, r *http.Request, _ *st
 	role := strings.ToUpper(strings.TrimSpace(req.Role))
 	if role != "" && role != "M" && role != "A" {
 		writeError(w, http.StatusBadRequest, "invalid role: must be empty, M, or A")
+		return
+	}
+	if role == "A" && len(req.Password) < minAdminPasswordLen {
+		writeError(w, http.StatusBadRequest, "administrator password must be at least 8 characters")
 		return
 	}
 	id, err := h.ctrl.Store().CreateUser(store.User{
@@ -755,10 +923,11 @@ func (h *handler) handleCreateUser(w http.ResponseWriter, r *http.Request, _ *st
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.audit(adminUser, "create user id=%d username=%q role=%q", u.ID, u.Username, u.Role)
 	writeJSON(w, http.StatusCreated, map[string]any{"user": h.toUserDTO(*u, 0)})
 }
 
-func (h *handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid user id")
@@ -814,6 +983,7 @@ func (h *handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, _ *st
 		return
 	}
 	if !active {
+		h.revokeUserSessions(id)
 		if srv := h.ctrl.Server(); srv != nil {
 			srv.DisconnectUser(id)
 		}
@@ -823,11 +993,20 @@ func (h *handler) handleUpdateUser(w http.ResponseWriter, r *http.Request, _ *st
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	if active {
+		if srv := h.ctrl.Server(); srv != nil {
+			srv.RefreshUserSnapshot(updated)
+		}
+	}
+	if !strings.EqualFold(strings.TrimSpace(updated.Role), "A") {
+		h.revokeUserSessions(id)
+	}
+	h.audit(adminUser, "update user id=%d username=%q role=%q active=%v", updated.ID, updated.Username, updated.Role, updated.IsActive)
 	counts := h.userSessionCounts()
 	writeJSON(w, http.StatusOK, map[string]any{"user": h.toUserDTO(*updated, counts[id])})
 }
 
-func (h *handler) handleResetPassword(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleResetPassword(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid user id")
@@ -840,8 +1019,8 @@ func (h *handler) handleResetPassword(w http.ResponseWriter, r *http.Request, _ 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if req.Password == "" {
-		writeError(w, http.StatusBadRequest, "password is required")
+	if len(req.Password) < minAdminPasswordLen {
+		writeError(w, http.StatusBadRequest, "password must be at least 8 characters")
 		return
 	}
 	u, err := h.ctrl.Store().GetUserByID(id)
@@ -857,10 +1036,38 @@ func (h *handler) handleResetPassword(w http.ResponseWriter, r *http.Request, _ 
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.revokeUserSessions(id)
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.DisconnectUser(id)
+	}
+	h.audit(adminUser, "reset password user id=%d username=%q", u.ID, u.Username)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
-func (h *handler) handleKickUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleKickUser(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	u, err := h.ctrl.Store().GetUserByID(id)
+	if err != nil {
+		if errors.Is(err, store.ErrUserNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	disconnected := 0
+	if srv := h.ctrl.Server(); srv != nil {
+		disconnected = srv.DisconnectUser(id)
+	}
+	h.audit(adminUser, "kick user id=%d username=%q disconnected=%d", u.ID, u.Username, disconnected)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "disconnected": disconnected})
+}
+
+func (h *handler) handleClearUserOfflineMessages(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid user id")
@@ -874,24 +1081,35 @@ func (h *handler) handleKickUser(w http.ResponseWriter, r *http.Request, _ *stor
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	disconnected := 0
-	if srv := h.ctrl.Server(); srv != nil {
-		disconnected = srv.DisconnectUser(id)
+	removed, err := h.ctrl.Store().ClearOfflineMessages(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "disconnected": disconnected})
+	h.audit(adminUser, "clear offline messages userId=%d removed=%d", id, removed)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"removed": removed,
+	})
 }
 
-func (h *handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err != nil || id <= 0 {
 		writeError(w, http.StatusBadRequest, "invalid user id")
 		return
 	}
 	var diskPaths []string
+	var offerIDs []string
 	if files, err := h.ctrl.Store().ListOfflineFiles(); err == nil {
 		for _, f := range files {
-			if f.TargetUID == id && f.Path != "" {
-				diskPaths = append(diskPaths, f.Path)
+			if f.TargetUID == id {
+				if f.Path != "" {
+					diskPaths = append(diskPaths, f.Path)
+				}
+				if f.OfferID != "" {
+					offerIDs = append(offerIDs, f.OfferID)
+				}
 			}
 		}
 	}
@@ -907,12 +1125,19 @@ func (h *handler) handleDeleteUser(w http.ResponseWriter, r *http.Request, _ *st
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.revokeUserSessions(id)
 	if srv := h.ctrl.Server(); srv != nil {
 		srv.DisconnectUser(id)
+		for _, oid := range offerIDs {
+			srv.DeleteOfflineOffer(oid)
+		}
 	}
 	for _, p := range diskPaths {
 		_ = os.Remove(p)
 	}
+	photoPath := filepath.Join(h.ctrl.Config().ResolveDataDir(), "photos", "users", strconv.FormatInt(id, 10)+".jpg")
+	_ = os.Remove(photoPath)
+	h.audit(adminUser, "delete user id=%d", id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1097,6 +1322,7 @@ func (h *handler) handleCreateRoom(w http.ResponseWriter, r *http.Request, admin
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.audit(adminUser, "create room key=%q name=%q members=%d", created.Key, created.Name, len(members))
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"room":    toRoomDTO(*created, len(members)),
 		"members": h.toRoomMemberDTOs(members),
@@ -1129,7 +1355,7 @@ func (h *handler) handleGetRoom(w http.ResponseWriter, r *http.Request, _ *store
 	})
 }
 
-func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	key := strings.ToLower(strings.TrimSpace(r.PathValue("key")))
 	if key == "" {
 		writeError(w, http.StatusBadRequest, "room key is required")
@@ -1144,16 +1370,13 @@ func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *st
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	if !existing.IsActive {
-		writeError(w, http.StatusBadRequest, "cannot modify an archived room")
-		return
-	}
 
 	var req struct {
 		Name       string `json:"name"`
 		PinMessage string `json:"pinMessage"`
 		AdminOnly  *bool  `json:"adminOnly"`
 		AllowLeave *bool  `json:"allowLeave"`
+		Archived   *bool  `json:"archived"`
 		Members    []struct {
 			UserID int64  `json:"userId"`
 			Role   string `json:"role"`
@@ -1162,6 +1385,26 @@ func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *st
 	if err := decodeJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	if !existing.IsActive {
+		if req.Archived != nil && !*req.Archived {
+			fallbackOwner := int64(0)
+			if adminUser != nil {
+				fallbackOwner = adminUser.ID
+			}
+			if err := h.ctrl.Store().UnarchiveRoom(existing.Key, fallbackOwner); err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+			existing, err = h.ctrl.Store().GetRoom(existing.Key)
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, err.Error())
+				return
+			}
+		} else {
+			writeError(w, http.StatusBadRequest, "cannot modify an archived room")
+			return
+		}
 	}
 	next := *existing
 	if name := strings.TrimSpace(req.Name); name != "" {
@@ -1179,12 +1422,13 @@ func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *st
 	var finalMembers []store.RoomMember
 	if req.Members != nil {
 		seen := make(map[int64]bool, len(req.Members))
+		ownerCount := 0
 		for _, m := range req.Members {
 			if m.UserID <= 0 || seen[m.UserID] {
 				continue
 			}
-			if _, err := h.ctrl.Store().GetUserByID(m.UserID); err != nil {
-				writeError(w, http.StatusBadRequest, "unknown member user id")
+			if _, err := h.ctrl.Store().GetActiveUserByID(m.UserID); err != nil {
+				writeError(w, http.StatusBadRequest, "member must be an active user")
 				return
 			}
 			seen[m.UserID] = true
@@ -1192,12 +1436,23 @@ func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *st
 			if role != "O" && role != "A" && role != "M" {
 				role = "M"
 			}
+			if role == "O" {
+				ownerCount++
+			}
 			finalMembers = append(finalMembers, store.RoomMember{
 				RoomKey:  existing.Key,
 				UserID:   m.UserID,
 				Role:     role,
 				IsActive: true,
 			})
+		}
+		if len(finalMembers) == 0 {
+			writeError(w, http.StatusBadRequest, "room must have at least one member")
+			return
+		}
+		if ownerCount == 0 {
+			writeError(w, http.StatusBadRequest, "room must have at least one owner")
+			return
 		}
 	} else {
 		curMembers, err := h.ctrl.Store().ListRoomMembers(existing.Key)
@@ -1229,13 +1484,58 @@ func (h *handler) handleUpdateRoom(w http.ResponseWriter, r *http.Request, _ *st
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	h.audit(adminUser, "update room key=%q name=%q members=%d", updated.Key, updated.Name, len(members))
 	writeJSON(w, http.StatusOK, map[string]any{
 		"room":    toRoomDTO(*updated, len(members)),
 		"members": h.toRoomMemberDTOs(members),
 	})
 }
 
-func (h *handler) handleDeleteRoom(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleUnarchiveRoom(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
+	key := strings.ToLower(strings.TrimSpace(r.PathValue("key")))
+	if key == "" {
+		writeError(w, http.StatusBadRequest, "room key is required")
+		return
+	}
+	room, err := h.ctrl.Store().GetRoom(key)
+	if err != nil {
+		if errors.Is(err, store.ErrRoomNotFound) {
+			writeError(w, http.StatusNotFound, "room not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	fallbackOwner := int64(0)
+	if adminUser != nil {
+		fallbackOwner = adminUser.ID
+	}
+	if err := h.ctrl.Store().UnarchiveRoom(room.Key, fallbackOwner); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.NotifyRoomConfigChanged(room.Key)
+	}
+	updated, err := h.ctrl.Store().GetRoom(room.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	members, err := h.ctrl.Store().ListRoomMembers(room.Key)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	h.audit(adminUser, "unarchive room key=%q", updated.Key)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":      true,
+		"room":    toRoomDTO(*updated, len(members)),
+		"members": h.toRoomMemberDTOs(members),
+	})
+}
+
+func (h *handler) handleDeleteRoom(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	key := strings.ToLower(strings.TrimSpace(r.PathValue("key")))
 	if key == "" {
 		writeError(w, http.StatusBadRequest, "room key is required")
@@ -1257,6 +1557,7 @@ func (h *handler) handleDeleteRoom(w http.ResponseWriter, r *http.Request, _ *st
 	if srv := h.ctrl.Server(); srv != nil {
 		srv.NotifyRoomDeleted(room.Key)
 	}
+	h.audit(adminUser, "archive room key=%q", room.Key)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -1270,7 +1571,7 @@ func (h *handler) handleListSessions(w http.ResponseWriter, r *http.Request, _ *
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
 
-func (h *handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	sid := strings.TrimSpace(r.PathValue("sid"))
 	if sid == "" {
 		writeError(w, http.StatusBadRequest, "session id is required")
@@ -1281,10 +1582,43 @@ func (h *handler) handleDeleteSession(w http.ResponseWriter, r *http.Request, _ 
 		writeError(w, http.StatusNotFound, "session not found")
 		return
 	}
+	h.audit(adminUser, "disconnect session sid=%q", sid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 // --- Storage handlers ---
+
+func parseOfflineFileMeta(f store.OfflineFile, userNames map[int64]string) (senderUID int64, senderName, fileName string) {
+	if from := strings.TrimSpace(f.FromJID); from != "" {
+		local := from
+		if idx := strings.IndexByte(local, '/'); idx >= 0 {
+			local = local[:idx]
+		}
+		if idx := strings.IndexByte(local, '@'); idx >= 0 {
+			local = local[:idx]
+		}
+		if uid, err := strconv.ParseInt(local, 10, 64); err == nil && uid > 0 {
+			senderUID = uid
+			senderName = userNames[uid]
+		}
+		if senderName == "" {
+			senderName = from
+		}
+	}
+	if strings.TrimSpace(f.Stanza) != "" {
+		if node, err := xmlstream.Parse(f.Stanza); err == nil && node != nil {
+			if si := node.Child("si"); si != nil {
+				if fn := si.Child("file"); fn != nil {
+					fileName = strings.TrimSpace(fn.Get("name"))
+					if fileName == "" {
+						fileName = strings.TrimSpace(fn.Get("orgname"))
+					}
+				}
+			}
+		}
+	}
+	return senderUID, senderName, fileName
+}
 
 func (h *handler) handleStorage(w http.ResponseWriter, r *http.Request, _ *store.User) {
 	cfg := h.ctrl.Config()
@@ -1309,17 +1643,27 @@ func (h *handler) handleStorage(w http.ResponseWriter, r *http.Request, _ *store
 	}
 	fileDTOs := make([]offlineFileDTO, 0, len(files))
 	for _, f := range files {
+		senderUID, senderName, fileName := parseOfflineFileMeta(f, userNames)
+		targetName := userNames[f.TargetUID]
 		fileDTOs = append(fileDTOs, offlineFileDTO{
-			OfferID:    f.OfferID,
-			TargetUID:  f.TargetUID,
-			TargetName: userNames[f.TargetUID],
-			Size:       f.Size,
-			CreatedAt:  f.CreatedAt,
-			ExpiresAt:  f.ExpiresAt,
+			ID:            f.OfferID,
+			OfferID:       f.OfferID,
+			FileName:      fileName,
+			SenderUID:     senderUID,
+			SenderName:    senderName,
+			TargetUID:     f.TargetUID,
+			TargetName:    targetName,
+			RecipientName: targetName,
+			Size:          f.Size,
+			CreatedAt:     f.CreatedAt,
+			ExpiresAt:     f.ExpiresAt,
 		})
 	}
+	disk := measureDiskUsage(cfg)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"disk":             measureDiskUsage(cfg),
+		"disk":             disk,
+		"tmpBytes":         disk.TmpBytes,
+		"tmpFiles":         disk.TmpFiles,
 		"offlineMessages":  stats.OfflineMessages,
 		"offlineFiles":     fileDTOs,
 		"offlineFileBytes": stats.OfflineFileBytes,
@@ -1327,7 +1671,7 @@ func (h *handler) handleStorage(w http.ResponseWriter, r *http.Request, _ *store
 	})
 }
 
-func (h *handler) handlePurgeOfflineFiles(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handlePurgeOfflineFiles(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	var req struct {
 		All bool `json:"all"`
 	}
@@ -1340,14 +1684,18 @@ func (h *handler) handlePurgeOfflineFiles(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	srv := h.ctrl.Server()
 	var freedBytes int64
 	for _, f := range deleted {
 		freedBytes += f.Size
 		if f.Path != "" {
 			_ = os.Remove(f.Path)
 		}
+		if srv != nil && f.OfferID != "" {
+			srv.DeleteOfflineOffer(f.OfferID)
+		}
 	}
-	h.ctrl.Logf("info", "purged %d offline file(s) (%d bytes, all=%v)", len(deleted), freedBytes, req.All)
+	h.audit(adminUser, "purge offline files count=%d bytes=%d all=%v", len(deleted), freedBytes, req.All)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"removed":    len(deleted),
@@ -1355,7 +1703,36 @@ func (h *handler) handlePurgeOfflineFiles(w http.ResponseWriter, r *http.Request
 	})
 }
 
-func (h *handler) handleClearOfflineMessages(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleDeleteOfflineFile(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "offline file id is required")
+		return
+	}
+	removed, found, err := h.ctrl.Store().DeleteOfflineFile(id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeError(w, http.StatusNotFound, "offline file not found")
+		return
+	}
+	if removed.Path != "" {
+		_ = os.Remove(removed.Path)
+	}
+	if srv := h.ctrl.Server(); srv != nil {
+		srv.DeleteOfflineOffer(removed.OfferID)
+	}
+	h.audit(adminUser, "delete offline file id=%q bytes=%d", removed.OfferID, removed.Size)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"removed":    1,
+		"freedBytes": removed.Size,
+	})
+}
+
+func (h *handler) handleClearOfflineMessages(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	var req struct {
 		UserID int64 `json:"userId"`
 	}
@@ -1368,7 +1745,7 @@ func (h *handler) handleClearOfflineMessages(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	h.ctrl.Logf("info", "cleared %d queued offline message(s) (userId=%d)", removed, req.UserID)
+	h.audit(adminUser, "clear offline messages userId=%d removed=%d", req.UserID, removed)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":      true,
 		"removed": removed,
@@ -1380,20 +1757,48 @@ func (h *handler) handleClearOfflineMessages(w http.ResponseWriter, r *http.Requ
 func (h *handler) handleGetConfig(w http.ResponseWriter, r *http.Request, _ *store.User) {
 	cfg := h.ctrl.Config()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":          cfg,
-		"configPath":      h.ctrl.ConfigPath(),
-		"dataDir":         cfg.ResolveDataDir(),
-		"restartRequired": h.ctrl.RestartRequired(),
-		"tls":             h.ctrl.TLSInfo(),
+		"config":              cfg,
+		"configPath":          h.ctrl.ConfigPath(),
+		"dataDir":             cfg.ResolveDataDir(),
+		"restartRequired":     h.ctrl.RestartRequired(),
+		"fullRestartRequired": h.ctrl.FullRestartRequired(),
+		"tls":                 h.ctrl.TLSInfo(),
 	})
 }
 
-func (h *handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request, _ *store.User) {
-	var next config.Config
-	if err := decodeJSON(w, r, &next); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+func (h *handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBodyBytes)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body")
 		return
 	}
+	var next config.Config
+	if err := json.Unmarshal(raw, &next); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request body")
+		return
+	}
+	// Accept camelCase "adminTLS"/"noTLS"/"requireTLS" aliases alongside config.json keys.
+	var alias struct {
+		AdminTLS   *bool `json:"adminTLS"`
+		AdminTls   *bool `json:"adminTls"`
+		NoTLS      *bool `json:"noTLS"`
+		NoTls      *bool `json:"noTls"`
+		RequireTLS *bool `json:"requireTLS"`
+		RequireTls *bool `json:"requireTls"`
+	}
+	if err := json.Unmarshal(raw, &alias); err == nil {
+		if alias.AdminTls == nil && alias.AdminTLS != nil {
+			next.AdminTLS = *alias.AdminTLS
+		}
+		if alias.NoTls == nil && alias.NoTLS != nil {
+			next.NoTLS = *alias.NoTLS
+		}
+		if alias.RequireTls == nil && alias.RequireTLS != nil {
+			next.RequireTLS = *alias.RequireTLS
+		}
+	}
+
 	cur := h.ctrl.Config()
 	if strings.TrimSpace(next.DataDir) == "" && cur.DataDir != "" {
 		next.DataDir = cur.DataDir
@@ -1406,19 +1811,23 @@ func (h *handler) handleUpdateConfig(w http.ResponseWriter, r *http.Request, _ *
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	fr := h.ctrl.FullRestartRequired()
+	h.audit(adminUser, "update config restartRequired=%v fullRestartRequired=%v", rr, fr)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"config":          h.ctrl.Config(),
-		"restartRequired": rr,
-		"tls":             h.ctrl.TLSInfo(),
+		"config":              h.ctrl.Config(),
+		"restartRequired":     rr,
+		"fullRestartRequired": fr,
+		"tls":                 h.ctrl.TLSInfo(),
 	})
 }
 
-func (h *handler) handleRegenerateTLS(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleRegenerateTLS(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	info, err := h.ctrl.RegenerateTLS()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	h.audit(adminUser, "regenerate TLS certificate fingerprint=%q", info.Fingerprint)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":  true,
 		"tls": info,
@@ -1439,6 +1848,9 @@ func (h *handler) handleGetUpdates(w http.ResponseWriter, r *http.Request, _ *st
 	info.CanApply = h.applyUpdate != nil && info.DownloadURL != ""
 
 	h.updateMu.Lock()
+	if info.Error == "" && info.DownloadURL != "" && h.updater.IsAllowedDownloadURL(info.DownloadURL) {
+		h.lastUpdateInfo = info
+	}
 	prog := h.updateProgress
 	h.updateMu.Unlock()
 
@@ -1455,7 +1867,7 @@ func (h *handler) handleGetUpdateProgress(w http.ResponseWriter, _ *http.Request
 	writeJSON(w, http.StatusOK, prog)
 }
 
-func (h *handler) handleApplyUpdate(w http.ResponseWriter, r *http.Request, _ *store.User) {
+func (h *handler) handleApplyUpdate(w http.ResponseWriter, r *http.Request, adminUser *store.User) {
 	if h.applyUpdate == nil {
 		writeError(w, http.StatusBadRequest, "in-place updates are only available inside Outpost Server Manager")
 		return
@@ -1463,13 +1875,33 @@ func (h *handler) handleApplyUpdate(w http.ResponseWriter, r *http.Request, _ *s
 	var req struct {
 		DownloadURL string `json:"downloadUrl"`
 	}
-	if err := decodeJSON(w, r, &req); err != nil {
+	if err := decodeOptionalJSON(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	dlURL := strings.TrimSpace(req.DownloadURL)
-	if dlURL == "" {
-		writeError(w, http.StatusBadRequest, "downloadUrl is required")
+	requestedURL := strings.TrimSpace(req.DownloadURL)
+
+	h.updateMu.Lock()
+	verifiedInfo := h.lastUpdateInfo
+	h.updateMu.Unlock()
+
+	if verifiedInfo.DownloadURL == "" {
+		checked := h.updater.Check(r.Context(), h.version, h.ctrl.Config().IncludePrereleases, false)
+		if checked.Error == "" && checked.DownloadURL != "" && h.updater.IsAllowedDownloadURL(checked.DownloadURL) {
+			h.updateMu.Lock()
+			h.lastUpdateInfo = checked
+			verifiedInfo = checked
+			h.updateMu.Unlock()
+		}
+	}
+
+	dlURL := strings.TrimSpace(verifiedInfo.DownloadURL)
+	if dlURL == "" || !h.updater.IsAllowedDownloadURL(dlURL) {
+		writeError(w, http.StatusBadRequest, "no verified release download available; check for updates first")
+		return
+	}
+	if requestedURL != "" && requestedURL != dlURL {
+		writeError(w, http.StatusBadRequest, "downloadUrl does not match verified release")
 		return
 	}
 
@@ -1487,6 +1919,7 @@ func (h *handler) handleApplyUpdate(w http.ResponseWriter, r *http.Request, _ *s
 	prog := h.updateProgress
 	h.updateMu.Unlock()
 
+	h.audit(adminUser, "apply update url=%q", dlURL)
 	h.ctrl.Logf("info", "starting self-update from %s", dlURL)
 	go func() {
 		err := h.applyUpdate(context.Background(), dlURL, func(p updater.Progress) {
@@ -1523,28 +1956,33 @@ func measureDiskUsage(cfg config.Config) diskUsageDTO {
 		}
 	}
 	dataDir := cfg.ResolveDataDir()
-	filesBytes := dirSize(filepath.Join(dataDir, "files"))
-	photosBytes := dirSize(filepath.Join(dataDir, "photos"))
+	filesBytes, _ := dirStats(filepath.Join(dataDir, "files"))
+	photosBytes, _ := dirStats(filepath.Join(dataDir, "photos"))
+	tmpBytes, tmpFiles := dirStats(filepath.Join(dataDir, "tmp"))
 	return diskUsageDTO{
 		DBBytes:     dbBytes,
 		FilesBytes:  filesBytes,
 		PhotosBytes: photosBytes,
-		TotalBytes:  dbBytes + filesBytes + photosBytes,
+		TmpBytes:    tmpBytes,
+		TmpFiles:    tmpFiles,
+		TotalBytes:  dbBytes + filesBytes + photosBytes + tmpBytes,
 	}
 }
 
-func dirSize(root string) int64 {
+func dirStats(root string) (int64, int) {
 	var total int64
+	var count int
 	_ = filepath.WalkDir(root, func(_ string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
 		if fi, err := d.Info(); err == nil {
 			total += fi.Size()
+			count++
 		}
 		return nil
 	})
-	return total
+	return total, count
 }
 
 func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
@@ -1590,17 +2028,20 @@ func clientIP(r *http.Request) string {
 
 // loginRateLimiter tracks per-IP failed login timestamps within a sliding window.
 type loginRateLimiter struct {
-	mu       sync.Mutex
-	maxFails int
-	window   time.Duration
-	failures map[string][]time.Time
+	mu         sync.Mutex
+	maxFails   int
+	window     time.Duration
+	maxEntries int
+	lastPrune  time.Time
+	failures   map[string][]time.Time
 }
 
 func newLoginRateLimiter(maxFails int, window time.Duration) *loginRateLimiter {
 	return &loginRateLimiter{
-		maxFails: maxFails,
-		window:   window,
-		failures: make(map[string][]time.Time),
+		maxFails:   maxFails,
+		window:     window,
+		maxEntries: rateLimitMaxEntries,
+		failures:   make(map[string][]time.Time),
 	}
 }
 
@@ -1621,17 +2062,62 @@ func (l *loginRateLimiter) pruneLocked(ip string, now time.Time) []time.Time {
 	return kept
 }
 
+func (l *loginRateLimiter) pruneAllLocked(now time.Time) {
+	cutoff := now.Add(-l.window)
+	for ip, list := range l.failures {
+		kept := list[:0]
+		for _, ts := range list {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) == 0 {
+			delete(l.failures, ip)
+		} else {
+			l.failures[ip] = kept
+		}
+	}
+	l.lastPrune = now
+}
+
 func (l *loginRateLimiter) allow(ip string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.pruneLocked(ip, time.Now())) < l.maxFails
+	now := time.Now()
+	if l.window > 0 && len(l.failures) > 0 && now.Sub(l.lastPrune) >= l.window {
+		l.pruneAllLocked(now)
+	}
+	return len(l.pruneLocked(ip, now)) < l.maxFails
 }
 
 func (l *loginRateLimiter) recordFailure(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
+	if l.window > 0 && len(l.failures) > 0 && now.Sub(l.lastPrune) >= l.window {
+		l.pruneAllLocked(now)
+	}
 	kept := l.pruneLocked(ip, now)
+	if _, exists := l.failures[ip]; !exists && l.maxEntries > 0 && len(l.failures) >= l.maxEntries {
+		l.pruneAllLocked(now)
+		if len(l.failures) >= l.maxEntries {
+			var victim string
+			var oldest time.Time
+			for k, list := range l.failures {
+				latest := list[len(list)-1]
+				if victim == "" || latest.Before(oldest) {
+					victim = k
+					oldest = latest
+				}
+			}
+			if victim != "" {
+				delete(l.failures, victim)
+			}
+		}
+	}
+	if len(kept) >= l.maxFails {
+		kept = kept[len(kept)-l.maxFails+1:]
+	}
 	l.failures[ip] = append(kept, now)
 }
 

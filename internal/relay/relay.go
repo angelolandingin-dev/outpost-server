@@ -81,6 +81,7 @@ type Service struct {
 
 	mu         sync.Mutex
 	closed     bool
+	tlsCfg     *tls.Config
 	pending    map[string]*pendingConn
 	handlers   map[string]func(net.Conn)
 	persistent map[string]func(net.Conn)
@@ -160,6 +161,7 @@ func New(cfg Config) (*Service, error) {
 		cfg:        cfg,
 		log:        logger,
 		done:       make(chan struct{}),
+		tlsCfg:     cfg.TLSConfig,
 		pending:    make(map[string]*pendingConn),
 		handlers:   make(map[string]func(net.Conn)),
 		persistent: make(map[string]func(net.Conn)),
@@ -194,7 +196,52 @@ func New(cfg Config) (*Service, error) {
 	if s.tlsLn != nil {
 		go s.acceptLoop(s.tlsLn, true)
 	}
+	go s.sweepLoop()
 	return s, nil
+}
+
+// SetTLSConfig hot-swaps the TLS configuration used for new TLS relay
+// handshakes (e.g. after regenerating the server certificate).
+func (s *Service) SetTLSConfig(tc *tls.Config) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.tlsCfg = tc
+	s.mu.Unlock()
+}
+
+func (s *Service) getTLSConfig() *tls.Config {
+	s.mu.Lock()
+	tc := s.tlsCfg
+	s.mu.Unlock()
+	if tc == nil {
+		return nil
+	}
+	return tc.Clone()
+}
+
+func (s *Service) sweepLoop() {
+	ticker := time.NewTicker(time.Minute)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.done:
+			return
+		case now := <-ticker.C:
+			s.mu.Lock()
+			s.pruneRegisteredLocked(now)
+			s.mu.Unlock()
+		}
+	}
+}
+
+func (s *Service) pruneRegisteredLocked(now time.Time) {
+	for h, reg := range s.registered {
+		if !reg.expires.IsZero() && now.After(reg.expires) {
+			delete(s.registered, h)
+		}
+	}
 }
 
 func listenerPort(ln net.Listener) int {
@@ -329,7 +376,9 @@ func (s *Service) RegisterHash(hash string, ttl time.Duration, maxBytes int64) b
 	if maxBytes <= 0 || maxBytes > s.cfg.MaxFileBytes {
 		maxBytes = s.cfg.MaxFileBytes
 	}
-	s.registered[hash] = hashRegistration{expires: time.Now().Add(ttl), maxBytes: maxBytes}
+	now := time.Now()
+	s.pruneRegisteredLocked(now)
+	s.registered[hash] = hashRegistration{expires: now.Add(ttl), maxBytes: maxBytes}
 	return true
 }
 
@@ -554,19 +603,36 @@ func (s *Service) serveConn(raw net.Conn, tlsPort bool) {
 	}
 	p := &pendingConn{hash: hash, conn: c, result: make(chan peerConn, 1), maxBytes: maxBytes}
 	s.pending[hash] = p
-	// Send the SOCKS5 CONNECT success reply immediately, before the peer
-	// connects. Receivers need it to send <streamhost-used/> to the
-	// initiator; the initiator only dials the relay after that arrives.
-	// Waiting for the partner first would deadlock every transfer. Raw-token
-	// and STARTTLS handshakes carry no SOCKS reply and must receive none.
+	s.mu.Unlock()
+
+	// Send the SOCKS5 CONNECT success reply immediately after releasing s.mu so
+	// a stalled peer never blocks other relay connections globally. Receivers
+	// need it to send <streamhost-used/> to the initiator; the initiator only
+	// dials the relay after that arrives. Raw-token and STARTTLS handshakes
+	// carry no SOCKS reply and must receive none.
 	if replyOK {
 		_ = c.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 		if err := writeFull(c, socksSuccess); err != nil {
+			s.mu.Lock()
 			if cur, ok := s.pending[hash]; ok && cur == p {
 				delete(s.pending, hash)
+				s.mu.Unlock()
+				s.closeConn(c)
+				return
 			}
 			s.mu.Unlock()
+			// A second connection already claimed p and incremented s.pairs.
+			peer := <-p.result
+			if peer.replyOK {
+				s.sendFailure(peer.conn)
+			}
 			s.closeConn(c)
+			s.closeConn(peer.conn)
+			s.mu.Lock()
+			if s.pairs > 0 {
+				s.pairs--
+			}
+			s.mu.Unlock()
 			return
 		}
 	}
@@ -574,12 +640,10 @@ func (s *Service) serveConn(raw net.Conn, tlsPort bool) {
 	// delivered itself while we were writing the reply.
 	select {
 	case peer := <-p.result:
-		s.mu.Unlock()
 		s.runPair(c, peer, maxBytes)
 		return
 	default:
 	}
-	s.mu.Unlock()
 
 	timer := time.NewTimer(s.cfg.PairTTL)
 	defer timer.Stop()
@@ -747,7 +811,11 @@ func (s *Service) acceptConn(raw net.Conn, tlsPort bool) (net.Conn, string, bool
 		return raw, token, true, err
 	}
 	if tlsPort && first[0] == 0x16 {
-		tc := tls.Server(&prefixConn{Conn: raw, prefix: []byte{0x16}}, s.cfg.TLSConfig.Clone())
+		tlsCfg := s.getTLSConfig()
+		if tlsCfg == nil {
+			return raw, "", false, errors.New("relay: TLS not configured")
+		}
+		tc := tls.Server(&prefixConn{Conn: raw, prefix: []byte{0x16}}, tlsCfg)
 		_ = tc.SetDeadline(time.Now().Add(handshakeTimeout))
 		if err := tc.Handshake(); err != nil {
 			return raw, "", false, err
@@ -773,7 +841,11 @@ func (s *Service) acceptConn(raw net.Conn, tlsPort bool) (net.Conn, string, bool
 	if err := writeFull(raw, []byte(startTLSBanner)); err != nil {
 		return raw, "", false, err
 	}
-	tc := tls.Server(raw, s.cfg.TLSConfig.Clone())
+	tlsCfg := s.getTLSConfig()
+	if tlsCfg == nil {
+		return raw, "", false, errors.New("relay: TLS not configured")
+	}
+	tc := tls.Server(raw, tlsCfg)
 	_ = tc.SetDeadline(time.Now().Add(handshakeTimeout))
 	if err := tc.Handshake(); err != nil {
 		return raw, "", false, err

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -47,6 +48,9 @@ func (a *DesktopApp) startup(ctx context.Context) {
 			} else {
 				_ = a.ctrl.Start()
 			}
+			if a.tray != nil {
+				a.tray.RefreshTooltip()
+			}
 		},
 		OnOpenWeb: func() {
 			_ = a.OpenWebAdmin()
@@ -54,6 +58,10 @@ func (a *DesktopApp) startup(ctx context.Context) {
 		OnQuit: a.quitApp,
 		IsRunning: func() bool {
 			return a.ctrl.Running()
+		},
+		WebAdminEnabled: func() bool {
+			cfg := a.ctrl.Config()
+			return !cfg.NoAdmin && strings.TrimSpace(cfg.AdminListen) != ""
 		},
 	})
 }
@@ -115,18 +123,28 @@ func (a *DesktopApp) SetTheme(theme string) {
 	}
 }
 
-// OpenWebAdmin launches the live HTTP Web Admin URL in the user's default browser.
+// OpenWebAdmin launches the live HTTP/HTTPS Web Admin URL in the user's default browser.
 func (a *DesktopApp) OpenWebAdmin() error {
-	addr := strings.TrimSpace(a.ctrl.Config().AdminListen)
+	cfg := a.ctrl.Config()
+	if cfg.NoAdmin {
+		return errors.New("web admin is disabled in configuration")
+	}
+	addr := strings.TrimSpace(cfg.AdminListen)
 	if addr == "" {
-		addr = "127.0.0.1:15123"
+		return errors.New("web admin listen address is not configured")
 	}
 	if strings.HasPrefix(addr, ":") {
 		addr = "127.0.0.1" + addr
 	} else if strings.HasPrefix(addr, "0.0.0.0:") {
 		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "0.0.0.0:")
+	} else if strings.HasPrefix(addr, "[::]:") {
+		addr = "127.0.0.1:" + strings.TrimPrefix(addr, "[::]:")
 	}
-	return OpenExternal(fmt.Sprintf("http://%s/", addr))
+	scheme := "http"
+	if cfg.AdminTLS {
+		scheme = "https"
+	}
+	return OpenExternal(fmt.Sprintf("%s://%s/", scheme, addr))
 }
 
 // OpenDataDir opens the server's data directory in Windows Explorer.

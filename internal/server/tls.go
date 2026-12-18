@@ -29,6 +29,7 @@ type TLSInfo struct {
 	Subject     string   `json:"subject"`
 	DNSNames    []string `json:"dnsNames"`
 	IPAddresses []string `json:"ipAddresses"`
+	SANs        []string `json:"sans"`
 	NotBefore   string   `json:"notBefore"`
 	NotAfter    string   `json:"notAfter"`
 	Fingerprint string   `json:"fingerprint"`
@@ -221,6 +222,7 @@ func InspectTLSConfig(cfg config.Config, tc *tls.Config) TLSInfo {
 		Source:      "disabled",
 		DNSNames:    []string{},
 		IPAddresses: []string{},
+		SANs:        []string{},
 	}
 	if cfg.NoTLS {
 		return info
@@ -270,6 +272,10 @@ func InspectTLSConfig(cfg config.Config, tc *tls.Config) TLSInfo {
 		}
 		info.IPAddresses = ips
 	}
+	sans := make([]string, 0, len(info.DNSNames)+len(info.IPAddresses))
+	sans = append(sans, info.DNSNames...)
+	sans = append(sans, info.IPAddresses...)
+	info.SANs = sans
 	info.NotBefore = leaf.NotBefore.UTC().Format(time.RFC3339)
 	info.NotAfter = leaf.NotAfter.UTC().Format(time.RFC3339)
 	sum := sha256.Sum256(leaf.Raw)

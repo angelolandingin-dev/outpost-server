@@ -1,7 +1,7 @@
 !include "MUI2.nsh"
 
 !ifndef APP_VERSION
-  !define APP_VERSION "0.4.0"
+  !define APP_VERSION "0.4.3"
 !endif
 
 !define APP_NAME "Outpost Server"
@@ -37,12 +37,26 @@ SetCompressor /SOLID lzma
 Section "Install"
   SetOutPath "$INSTDIR"
 
-  ; Close only Outpost Server Manager / CLI processes before replacing binaries.
-  ; Never touch Outpost, Outpost Phoenix, or Output Messenger.
+  ; Try graceful close first, then force-kill only Outpost Server Manager / CLI
+  ; processes before replacing binaries. Never touch Outpost, Outpost Phoenix,
+  ; or Output Messenger.
+  nsExec::ExecToStack 'taskkill /IM ${APP_EXE}'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /IM Outpost-Server-Manager-windows-amd64.exe'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /IM ${CLI_EXE}'
+  Pop $0
+  Pop $1
+  Sleep 1500
   nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
   Pop $0
   Pop $1
   nsExec::ExecToStack 'taskkill /F /IM Outpost-Server-Manager-windows-amd64.exe'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM ${CLI_EXE}'
   Pop $0
   Pop $1
 
@@ -68,7 +82,17 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
+  nsExec::ExecToStack 'taskkill /IM ${APP_EXE}'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /IM ${CLI_EXE}'
+  Pop $0
+  Pop $1
+  Sleep 1500
   nsExec::ExecToStack 'taskkill /F /IM ${APP_EXE}'
+  Pop $0
+  Pop $1
+  nsExec::ExecToStack 'taskkill /F /IM ${CLI_EXE}'
   Pop $0
   Pop $1
 

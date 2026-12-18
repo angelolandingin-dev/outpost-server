@@ -18,6 +18,7 @@ import (
 )
 
 const (
+	Version              = "0.4.3"
 	DefaultListen        = "0.0.0.0:15121"
 	DefaultAdminListen   = "127.0.0.1:15123"
 	DefaultDomain        = "a"
@@ -34,7 +35,7 @@ const (
 type Config struct {
 	// Domain is the XMPP-style server domain used in JIDs (e.g. "a" => 87@a).
 	Domain string `json:"domain"`
-	// Listen is the client-facing XMPP-style listener address (127.0.0.1:15121 by default).
+	// Listen is the client-facing XMPP-style listener address (0.0.0.0:15121 by default).
 	Listen string `json:"listen"`
 	// DataDir stores the server database, TLS cert/key, uploaded files, and logs.
 	DataDir string `json:"dataDir"`
@@ -52,9 +53,9 @@ type Config struct {
 	RequireTLS bool `json:"requireTls,omitempty"`
 	// AllowInsecureRemote permits plaintext SASL PLAIN on non-loopback binds.
 	AllowInsecureRemote bool `json:"allowInsecureRemote,omitempty"`
-	// RelayListen is the plain SOCKS5 file relay listener (default 127.0.0.1:15135).
+	// RelayListen is the plain SOCKS5 file relay listener (default 0.0.0.0:15135).
 	RelayListen string `json:"relayListen,omitempty"`
-	// RelayTLSListen is the TLS file relay listener (default 127.0.0.1:15122).
+	// RelayTLSListen is the TLS file relay listener (default 0.0.0.0:15122).
 	RelayTLSListen string `json:"relayTlsListen,omitempty"`
 	// PublicHost is the hostname/IP advertised in streamhost entries and disco
 	// results. Empty derives it from RelayListen (127.0.0.1 fallback).
@@ -67,6 +68,10 @@ type Config struct {
 	NoRelay bool `json:"noRelay,omitempty"`
 	// AdminListen is the HTTP listen address for the embedded admin web UI.
 	AdminListen string `json:"adminListen,omitempty"`
+	// AdminTLS serves the embedded admin web UI over HTTPS using the server TLS cert.
+	AdminTLS bool `json:"adminTls,omitempty"`
+	// AllowPlaintextAdmin permits plain HTTP admin binds on non-loopback interfaces.
+	AllowPlaintextAdmin bool `json:"allowPlaintextAdmin,omitempty"`
 	// NoAdmin disables the embedded web admin HTTP server.
 	NoAdmin bool `json:"noAdmin,omitempty"`
 	// AutoStartServer controls whether the desktop manager starts XMPP on launch (nil => true).

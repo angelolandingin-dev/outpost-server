@@ -1039,6 +1039,44 @@ func (c *Conn) mucHandleRoomConfigSet(n, query *xmlstream.Node, snap connSnapsho
 		memberIDs = ids
 	}
 
+	curOwners := make(map[int64]bool)
+	for _, m := range curMembers {
+		if m.Role == "O" {
+			curOwners[m.UserID] = true
+		}
+	}
+
+	if member.Role != "O" {
+		if hasOwners {
+			if len(ownersIDs) != len(curOwners) {
+				c.mucSendIQError(n, roomBare, "auth", "forbidden")
+				return true
+			}
+			for _, id := range ownersIDs {
+				if !curOwners[id] {
+					c.mucSendIQError(n, roomBare, "auth", "forbidden")
+					return true
+				}
+			}
+		}
+		if hasAdmins {
+			for _, id := range adminsIDs {
+				if curOwners[id] {
+					c.mucSendIQError(n, roomBare, "auth", "forbidden")
+					return true
+				}
+			}
+		}
+		if hasMembers {
+			for _, id := range memberIDs {
+				if curOwners[id] {
+					c.mucSendIQError(n, roomBare, "auth", "forbidden")
+					return true
+				}
+			}
+		}
+	}
+
 	hasAnyMemberField := hasOwners || hasAdmins || hasMembers
 	finalRoles := make(map[int64]string)
 	if hasAnyMemberField {
@@ -1091,11 +1129,30 @@ func (c *Conn) mucHandleRoomConfigSet(n, query *xmlstream.Node, snap connSnapsho
 			}
 		}
 		if !hasOwner {
+			if member.Role != "O" {
+				c.mucSendIQError(n, roomBare, "auth", "forbidden")
+				return true
+			}
 			finalRoles[snap.user.ID] = "O"
 		}
 	} else {
 		for _, m := range curMembers {
 			finalRoles[m.UserID] = m.Role
+		}
+	}
+
+	if member.Role != "O" {
+		for ownerID := range curOwners {
+			if finalRoles[ownerID] != "O" {
+				c.mucSendIQError(n, roomBare, "auth", "forbidden")
+				return true
+			}
+		}
+		for id, role := range finalRoles {
+			if role == "O" && !curOwners[id] {
+				c.mucSendIQError(n, roomBare, "auth", "forbidden")
+				return true
+			}
 		}
 	}
 
@@ -1297,6 +1354,10 @@ func (c *Conn) handleRoomMessage(n *xmlstream.Node, self connSnapshot) {
 
 	cmd := strings.TrimSpace(n.Get("cmd"))
 	if cmd == "113" || cmd == "80" {
+		if member.Role != "O" && member.Role != "A" {
+			c.mucSendMessageError(roomBare, self.fullJID, n.Get("id"), "auth", "forbidden")
+			return
+		}
 		c.mucHandleAddInviteCommand(n, self, roomBare)
 		return
 	}
@@ -1309,6 +1370,10 @@ func (c *Conn) handleRoomMessage(n *xmlstream.Node, self connSnapshot) {
 	isAdmin := member.Role == "O" || member.Role == "A"
 	if room.AdminOnly && !isAdmin && mucIsSubstantiveRoomMessage(n) {
 		c.mucSendMessageError(roomBare, self.fullJID, n.Get("id"), "auth", "forbidden")
+		return
+	}
+
+	if !c.srv.authorizeMessageEvent(self, "room", roomBare, n) {
 		return
 	}
 

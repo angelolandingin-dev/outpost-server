@@ -5,12 +5,14 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/wailsapp/wails/v2"
@@ -25,7 +27,7 @@ import (
 	"github.com/angelolandingin-dev/outpost-server/internal/updater"
 )
 
-var AppVersion = "0.4.1"
+var AppVersion = config.Version
 
 func main() {
 	waitForUpdate := false
@@ -53,9 +55,34 @@ func main() {
 	if err != nil {
 		log.Fatalf("open store: %v", err)
 	}
-	defer st.Close()
+	var closeStoreOnce sync.Once
+	closeStore := func() {
+		closeStoreOnce.Do(func() {
+			_ = st.Close()
+		})
+	}
+	defer closeStore()
 
-	ctrl := server.NewController(cfgPath, cfg, st, nil)
+	logFile, logErr := newRotatingFileWriter(filepath.Join(cfg.ResolveDataDir(), "manager.log"), managerLogMaxBytes)
+	var closeLogOnce sync.Once
+	closeLog := func() {
+		closeLogOnce.Do(func() {
+			if logFile != nil {
+				_ = logFile.Close()
+			}
+		})
+	}
+	defer closeLog()
+
+	var ctrl *server.Controller
+	if logErr == nil && logFile != nil {
+		ctrl = server.NewController(cfgPath, cfg, st, logFile)
+	} else {
+		ctrl = server.NewController(cfgPath, cfg, st, nil)
+		if logErr != nil {
+			ctrl.Logf("warn", "persistent log file unavailable: %v", logErr)
+		}
+	}
 
 	tokenBytes := make([]byte, 32)
 	_, _ = rand.Read(tokenBytes)
@@ -89,6 +116,8 @@ func main() {
 				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				_ = ctrl.Stop(shutCtx)
 				cancel()
+				closeStore()
+				closeLog()
 				ReleaseSingleInstance()
 			}, func() {
 				if app != nil {
@@ -107,12 +136,32 @@ func main() {
 	}
 
 	if !cfg.NoAdmin && strings.TrimSpace(cfg.AdminListen) != "" {
-		ln, srv, err := admin.StartHTTPServer(httpCtx, cfg.AdminListen, adminHandler)
-		if err != nil {
-			ctrl.Logf("warn", "web admin listener disabled: %v", err)
-		} else {
-			adminSrv = srv
-			ctrl.Logf("info", "web admin listening on http://%s", ln.Addr().String())
+		var adminTLSCfg *tls.Config
+		startAdmin := true
+		if cfg.AdminTLS {
+			tc, err := ctrl.TLSConfig()
+			if err != nil || tc == nil {
+				ctrl.Logf("warn", "web admin HTTPS disabled: %v", err)
+				startAdmin = false
+			} else {
+				adminTLSCfg = tc
+			}
+		} else if !config.IsLoopbackAddr(cfg.AdminListen) && !cfg.AllowPlaintextAdmin && !cfg.AllowInsecureRemote {
+			ctrl.Logf("warn", "refusing non-loopback plain HTTP web admin on %s without adminTls or allowPlaintextAdmin", cfg.AdminListen)
+			startAdmin = false
+		}
+		if startAdmin {
+			ln, srv, err := admin.StartHTTPServerWithTLS(httpCtx, cfg.AdminListen, adminHandler, adminTLSCfg)
+			if err != nil {
+				ctrl.Logf("warn", "web admin listener disabled: %v", err)
+			} else {
+				adminSrv = srv
+				scheme := "http"
+				if adminTLSCfg != nil {
+					scheme = "https"
+				}
+				ctrl.Logf("info", "web admin listening on %s://%s", scheme, ln.Addr().String())
+			}
 		}
 	}
 	defer func() {

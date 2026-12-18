@@ -10,7 +10,15 @@ import (
 	"time"
 )
 
-const historyUTCLayout = "2006-01-02 15:04:05"
+const (
+	historyUTCLayout          = "2006-01-02 15:04:05"
+	MaxUserSettingsPerUser    = 512
+	MaxUserSettingKeyBytes    = 128
+	MaxUserSettingValueBytes  = 64 << 10
+	MaxUserSettingsTotalBytes = 512 << 10
+)
+
+var ErrUserSettingsLimitExceeded = errors.New("user settings quota exceeded")
 
 func historyNowUTC() string {
 	return time.Now().UTC().Format(historyUTCLayout)
@@ -27,7 +35,7 @@ type ReactionEntry struct {
 	Emoji string `json:"emoji"`
 }
 
-const messageSelectCols = `id, msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, votes, created_at`
+const messageSelectCols = `id, msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, votes, created_at, modified_at`
 
 func scanStoredMessage(row interface{ Scan(dest ...any) error }) (*StoredMessage, error) {
 	var m StoredMessage
@@ -36,7 +44,7 @@ func scanStoredMessage(row interface{ Scan(dest ...any) error }) (*StoredMessage
 	err := row.Scan(
 		&m.ID, &m.MsgID, &m.ConvoType, &m.ConvoKey, &m.SenderID, &recipient,
 		&m.Body, &m.ReplyTo, &isFile, &m.FileMeta, &isEdited, &isDeleted,
-		&m.ReactionsJSON, &ackRequired, &m.AckedByJSON, &m.Votes, &m.CreatedAt,
+		&m.ReactionsJSON, &ackRequired, &m.AckedByJSON, &m.Votes, &m.CreatedAt, &m.ModifiedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -46,6 +54,9 @@ func scanStoredMessage(row interface{ Scan(dest ...any) error }) (*StoredMessage
 	m.IsEdited = isEdited != 0
 	m.IsDeleted = isDeleted != 0
 	m.AckRequired = ackRequired != 0
+	if m.ModifiedAt == "" {
+		m.ModifiedAt = m.CreatedAt
+	}
 	return &m, nil
 }
 
@@ -87,6 +98,10 @@ func (s *Store) InsertMessageIfAbsent(m *StoredMessage, receipt *ReadReceipt) (b
 	if created == "" {
 		created = historyNowUTC()
 	}
+	modified := m.ModifiedAt
+	if modified == "" {
+		modified = created
+	}
 	reactions := m.ReactionsJSON
 	if reactions == "" {
 		reactions = "[]"
@@ -100,11 +115,11 @@ func (s *Store) InsertMessageIfAbsent(m *StoredMessage, receipt *ReadReceipt) (b
 		recipient = m.RecipientID
 	}
 	res, err := tx.Exec(`INSERT INTO messages
-		(msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, votes, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		(msg_id, convo_type, convo_key, sender_id, recipient_id, body, reply_to, is_file, file_meta, is_edited, is_deleted, reactions_json, ack_required, acked_by_json, votes, created_at, modified_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		m.MsgID, m.ConvoType, m.ConvoKey, m.SenderID, recipient, m.Body, m.ReplyTo,
 		boolInt(m.IsFile), m.FileMeta, boolInt(m.IsEdited), boolInt(m.IsDeleted),
-		reactions, boolInt(m.AckRequired), acked, m.Votes, created)
+		reactions, boolInt(m.AckRequired), acked, m.Votes, created, modified)
 	if err != nil {
 		return false, err
 	}
@@ -129,6 +144,7 @@ func (s *Store) InsertMessageIfAbsent(m *StoredMessage, receipt *ReadReceipt) (b
 	}
 	m.ID = id
 	m.CreatedAt = created
+	m.ModifiedAt = modified
 	m.ReactionsJSON = reactions
 	m.AckedByJSON = acked
 	return true, nil
@@ -147,9 +163,94 @@ func (s *Store) FindMessage(convoType, convoKey, msgID string) (*StoredMessage, 
 	return m, err
 }
 
+// FindMessageForUser returns the first stored message matching msgID that is
+// visible to userID (either a DM conversation they participate in, or a room
+// message they authored or in a room where they hold active membership).
+func (s *Store) FindMessageForUser(userID int64, msgID string) (*StoredMessage, error) {
+	if userID <= 0 || strings.TrimSpace(msgID) == "" {
+		return nil, nil
+	}
+	uidStr := strconv.FormatInt(userID, 10)
+	row := s.db.QueryRow(`SELECT `+messageSelectCols+` FROM messages
+		WHERE msg_id = ?
+		  AND (
+		    (convo_type = 'dm' AND (sender_id = ? OR recipient_id = ? OR convo_key LIKE ? OR convo_key LIKE ?))
+		    OR
+		    (convo_type = 'room' AND (sender_id = ? OR EXISTS (
+		      SELECT 1 FROM room_members m
+		      JOIN rooms r ON r.room_key = m.room_key
+		      WHERE m.room_key = messages.convo_key AND m.user_id = ? AND m.is_active = 1 AND r.is_active = 1
+		    )))
+		  )
+		ORDER BY id ASC LIMIT 1`,
+		msgID, userID, userID, uidStr+":%", "%:"+uidStr, userID, userID)
+	m, err := scanStoredMessage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return m, err
+}
+
+// FindMessagesForUserBatch fetches all stored messages matching any msgID in
+// msgIDs that are visible to userID (either DMs they participate in, or room
+// messages they authored or in active rooms where they hold active membership).
+// Queries are chunked to stay under SQLite's variable limit and avoid N+1 loops.
+func (s *Store) FindMessagesForUserBatch(userID int64, msgIDs []string) (map[string][]*StoredMessage, error) {
+	out := make(map[string][]*StoredMessage)
+	ids := uniqueTrimmedStrings(msgIDs)
+	if userID <= 0 || len(ids) == 0 {
+		return out, nil
+	}
+	uidStr := strconv.FormatInt(userID, 10)
+	const chunkSize = 400
+	for start := 0; start < len(ids); start += chunkSize {
+		end := start + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]any, 0, len(chunk)+6)
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		args = append(args, userID, userID, uidStr+":%", "%:"+uidStr, userID, userID)
+		query := `SELECT ` + messageSelectCols + ` FROM messages
+			WHERE msg_id IN (` + strings.Join(placeholders, ",") + `)
+			  AND (
+			    (convo_type = 'dm' AND (sender_id = ? OR recipient_id = ? OR convo_key LIKE ? OR convo_key LIKE ?))
+			    OR
+			    (convo_type = 'room' AND (sender_id = ? OR EXISTS (
+			      SELECT 1 FROM room_members m
+			      JOIN rooms r ON r.room_key = m.room_key
+			      WHERE m.room_key = messages.convo_key AND m.user_id = ? AND m.is_active = 1 AND r.is_active = 1
+			    )))
+			  )
+			ORDER BY id ASC`
+		rows, err := s.db.Query(query, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			m, err := scanStoredMessage(rows)
+			if err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			out[m.MsgID] = append(out[m.MsgID], m)
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	return out, nil
+}
+
 // FindMessageAnyConvo returns the first stored message matching msgID across
-// conversations, or (nil, nil) when none exists. Used to classify persisted
-// read receipts whose schema does not carry the conversation key.
+// conversations, or (nil, nil) when none exists.
 func (s *Store) FindMessageAnyConvo(msgID string) (*StoredMessage, error) {
 	row := s.db.QueryRow(`SELECT `+messageSelectCols+` FROM messages WHERE msg_id = ? ORDER BY id ASC LIMIT 1`, msgID)
 	m, err := scanStoredMessage(row)
@@ -163,8 +264,8 @@ func (s *Store) FindMessageAnyConvo(msgID string) (*StoredMessage, error) {
 func (s *Store) EditMessage(convoType, convoKey, msgID, newBody string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE messages SET body = ?, is_edited = 1
-		WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`, newBody, convoType, convoKey, msgID)
+	res, err := s.db.Exec(`UPDATE messages SET body = ?, is_edited = 1, modified_at = ?
+		WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`, newBody, historyNowUTC(), convoType, convoKey, msgID)
 	if err != nil {
 		return false, err
 	}
@@ -179,8 +280,8 @@ func (s *Store) EditMessage(convoType, convoKey, msgID, newBody string) (bool, e
 func (s *Store) DeleteMessage(convoType, convoKey, msgID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE messages SET body = '', is_deleted = 1, is_edited = 1, is_file = 0, file_meta = ''
-		WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`, convoType, convoKey, msgID)
+	res, err := s.db.Exec(`UPDATE messages SET body = '', is_deleted = 1, is_edited = 1, is_file = 0, file_meta = '', modified_at = ?
+		WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`, historyNowUTC(), convoType, convoKey, msgID)
 	if err != nil {
 		return false, err
 	}
@@ -259,7 +360,7 @@ func (s *Store) writeReactionsByID(id int64, entries []ReactionEntry) (bool, err
 	if err != nil {
 		return false, err
 	}
-	if _, err := s.db.Exec(`UPDATE messages SET reactions_json = ? WHERE id = ?`, string(raw), id); err != nil {
+	if _, err := s.db.Exec(`UPDATE messages SET reactions_json = ?, modified_at = ? WHERE id = ?`, string(raw), historyNowUTC(), id); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -269,8 +370,8 @@ func (s *Store) writeReactionsByID(id int64, entries []ReactionEntry) (bool, err
 func (s *Store) SetMessageAckRequired(convoType, convoKey, msgID string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE messages SET ack_required = 1
-		WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`, convoType, convoKey, msgID)
+	res, err := s.db.Exec(`UPDATE messages SET ack_required = 1, modified_at = ?
+		WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`, historyNowUTC(), convoType, convoKey, msgID)
 	if err != nil {
 		return false, err
 	}
@@ -309,7 +410,7 @@ func (s *Store) AddMessageAck(convoType, convoKey, msgID string, uid int64, disp
 	if err != nil {
 		return false, err
 	}
-	if _, err := s.db.Exec(`UPDATE messages SET acked_by_json = ? WHERE id = ?`, string(raw), id); err != nil {
+	if _, err := s.db.Exec(`UPDATE messages SET acked_by_json = ?, modified_at = ? WHERE id = ?`, string(raw), historyNowUTC(), id); err != nil {
 		return false, err
 	}
 	return true, nil
@@ -317,68 +418,95 @@ func (s *Store) AddMessageAck(convoType, convoKey, msgID string, uid int64, disp
 
 // ListMessagesForUserSince returns non-deleted messages visible to userID
 // (their 1:1 conversations plus active rooms they are active members of)
-// created at or after cutoff, ordered by row id ascending and capped at limit.
+// created or modified at or after cutoff, ordered by row id ascending and
+// capped at limit.
 func (s *Store) ListMessagesForUserSince(userID int64, cutoff string, limit int) ([]StoredMessage, error) {
+	rows, _, err := s.ListMessagesForUserPage(userID, cutoff, 0, false, limit)
+	return rows, err
+}
+
+// ListMessagesForUserPage returns a cursor-paginated slice of messages visible
+// to userID with id > afterID and (created_at >= cutoff OR modified_at >= cutoff),
+// ordered by row id ascending. When includeDeleted is true, tombstoned
+// messages modified since cutoff are included so multi-device clients can sync
+// deletions. The boolean return reports whether additional rows exist beyond
+// this page.
+func (s *Store) ListMessagesForUserPage(userID int64, cutoff string, afterID int64, includeDeleted bool, limit int) ([]StoredMessage, bool, error) {
 	if limit <= 0 {
 		limit = 1000
 	}
 	if limit > 5000 {
 		limit = 5000
 	}
-	uidStr := strconv.FormatInt(userID, 10)
+	fetchLimit := limit + 1
+	deletedClause := ""
+	if !includeDeleted {
+		deletedClause = " AND is_deleted = 0"
+	}
 
-	rows, err := s.db.Query(`SELECT `+messageSelectCols+` FROM messages
-		WHERE convo_type = 'dm' AND is_deleted = 0 AND created_at >= ?
-		  AND (convo_key LIKE ? OR convo_key LIKE ?)
-		ORDER BY id ASC LIMIT ?`, cutoff, uidStr+":%", "%:"+uidStr, limit)
-	if err != nil {
-		return nil, err
-	}
 	var out []StoredMessage
-	for rows.Next() {
-		m, err := scanStoredMessage(rows)
-		if err != nil {
-			_ = rows.Close()
-			return nil, err
+	seenIDs := make(map[int64]struct{})
+	appendRows := func(rows *sql.Rows) error {
+		defer rows.Close()
+		for rows.Next() {
+			m, err := scanStoredMessage(rows)
+			if err != nil {
+				return err
+			}
+			if _, dup := seenIDs[m.ID]; dup {
+				continue
+			}
+			seenIDs[m.ID] = struct{}{}
+			out = append(out, *m)
 		}
-		out = append(out, *m)
+		return rows.Err()
 	}
-	if err := rows.Err(); err != nil {
-		_ = rows.Close()
-		return nil, err
+
+	// Indexed DM lookup by sender_id and recipient_id (avoids full-scan LIKE '%:uid').
+	dmBySender, err := s.db.Query(`SELECT `+messageSelectCols+` FROM messages
+		WHERE convo_type = 'dm' AND sender_id = ? AND id > ?`+deletedClause+`
+		  AND (created_at >= ? OR modified_at >= ?)
+		ORDER BY id ASC LIMIT ?`, userID, afterID, cutoff, cutoff, fetchLimit)
+	if err != nil {
+		return nil, false, err
 	}
-	_ = rows.Close()
+	if err := appendRows(dmBySender); err != nil {
+		return nil, false, err
+	}
+
+	dmByRecipient, err := s.db.Query(`SELECT `+messageSelectCols+` FROM messages
+		WHERE convo_type = 'dm' AND recipient_id = ? AND id > ?`+deletedClause+`
+		  AND (created_at >= ? OR modified_at >= ?)
+		ORDER BY id ASC LIMIT ?`, userID, afterID, cutoff, cutoff, fetchLimit)
+	if err != nil {
+		return nil, false, err
+	}
+	if err := appendRows(dmByRecipient); err != nil {
+		return nil, false, err
+	}
 
 	roomKeys, err := s.ListUserRoomKeys(userID)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	for _, roomKey := range roomKeys {
 		rrows, err := s.db.Query(`SELECT `+messageSelectCols+` FROM messages
-			WHERE convo_type = 'room' AND convo_key = ? AND is_deleted = 0 AND created_at >= ?
-			ORDER BY id ASC LIMIT ?`, roomKey, cutoff, limit)
+			WHERE convo_type = 'room' AND convo_key = ? AND id > ?`+deletedClause+`
+			  AND (created_at >= ? OR modified_at >= ?)
+			ORDER BY id ASC LIMIT ?`, roomKey, afterID, cutoff, cutoff, fetchLimit)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		for rrows.Next() {
-			m, err := scanStoredMessage(rrows)
-			if err != nil {
-				_ = rrows.Close()
-				return nil, err
-			}
-			out = append(out, *m)
+		if err := appendRows(rrows); err != nil {
+			return nil, false, err
 		}
-		if err := rrows.Err(); err != nil {
-			_ = rrows.Close()
-			return nil, err
-		}
-		_ = rrows.Close()
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
-	if len(out) > limit {
+	hasMore := len(out) > limit
+	if hasMore {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, hasMore, nil
 }
 
 // ListUserRoomKeys returns active room keys where userID has an active
@@ -554,8 +682,8 @@ func (s *Store) UpsertReadReceipt(r ReadReceipt) error {
 func (s *Store) SetMessageVotes(convoType, convoKey, msgID, votes string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	res, err := s.db.Exec(`UPDATE messages SET votes = ? WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`,
-		votes, convoType, convoKey, msgID)
+	res, err := s.db.Exec(`UPDATE messages SET votes = ?, modified_at = ? WHERE convo_type = ? AND convo_key = ? AND msg_id = ?`,
+		votes, historyNowUTC(), convoType, convoKey, msgID)
 	if err != nil {
 		return false, err
 	}
@@ -593,7 +721,7 @@ func (s *Store) ListReadReceiptsSince(userID int64, since string) ([]ReadReceipt
 }
 
 // UpsertUserSettings stores/updates the provided key -> normalized value map
-// for a user in one transaction.
+// for a user in one transaction, enforcing per-user row count and byte caps.
 func (s *Store) UpsertUserSettings(userID int64, kv map[string]string, updatedAt string) error {
 	if len(kv) == 0 {
 		return nil
@@ -602,7 +730,10 @@ func (s *Store) UpsertUserSettings(userID int64, kv map[string]string, updatedAt
 		updatedAt = historyNowUTC()
 	}
 	keys := make([]string, 0, len(kv))
-	for k := range kv {
+	for k, v := range kv {
+		if len(k) > MaxUserSettingKeyBytes || len(v) > MaxUserSettingValueBytes {
+			return ErrUserSettingsLimitExceeded
+		}
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
@@ -614,6 +745,44 @@ func (s *Store) UpsertUserSettings(userID int64, kv map[string]string, updatedAt
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	existing := make(map[string]int)
+	var totalBytes int
+	rows, err := tx.Query(`SELECT setting_key, LENGTH(CAST(setting_value AS BLOB)) FROM user_settings WHERE user_id = ?`, userID)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var k string
+		var sz int
+		if err := rows.Scan(&k, &sz); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		existing[k] = sz
+		totalBytes += len(k) + sz
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+
+	newCount := len(existing)
+	newTotal := totalBytes
+	for _, k := range keys {
+		newSz := len(kv[k])
+		if oldSz, ok := existing[k]; ok {
+			newTotal += newSz - oldSz
+		} else {
+			newCount++
+			newTotal += len(k) + newSz
+		}
+	}
+	if newCount > MaxUserSettingsPerUser || newTotal > MaxUserSettingsTotalBytes {
+		return ErrUserSettingsLimitExceeded
+	}
+
 	stmt, err := tx.Prepare(`INSERT INTO user_settings (user_id, setting_key, setting_value, updated_at) VALUES (?, ?, ?, ?)
 		ON CONFLICT(user_id, setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at`)
 	if err != nil {

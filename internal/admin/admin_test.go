@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -267,7 +269,7 @@ func TestUsersRoomsSessionsStorageConfigAndLifecycle(t *testing.T) {
 	// Setup admin & authenticate.
 	setupResp := env.api("POST", "/api/auth/setup", map[string]any{
 		"username": "admin",
-		"password": "secret",
+		"password": "admin-secret",
 	})
 	if setupResp.Code != http.StatusCreated {
 		t.Fatalf("setup = %d", setupResp.Code)
@@ -415,19 +417,20 @@ func TestUsersRoomsSessionsStorageConfigAndLifecycle(t *testing.T) {
 		t.Fatalf("DELETE bob = %d (%s)", r.Code, r.Body.String())
 	}
 
-	// Config update -> live companyName does not require restart, listener/host change does.
+	// Config update -> includePrereleases does not require restart, companyName/publicHost does.
 	cfgData := decodeMap(t, env.api("GET", "/api/config", nil))
 	cfgObj := cfgData["config"].(map[string]any)
 	fpBefore := cfgData["tls"].(map[string]any)["fingerprint"].(string)
-	cfgObj["companyName"] = "Updated Corp"
+	cfgObj["includePrereleases"] = true
 	putLive := env.api("PUT", "/api/config", cfgObj)
 	if putLive.Code != http.StatusOK {
 		t.Fatalf("PUT /api/config (live) = %d (%s)", putLive.Code, putLive.Body.String())
 	}
 	if decodeMap(t, putLive)["restartRequired"] != false {
-		t.Fatal("expected companyName-only update to keep restartRequired=false")
+		t.Fatal("expected includePrereleases-only update to keep restartRequired=false")
 	}
 
+	cfgObj["companyName"] = "Updated Corp"
 	cfgObj["publicHost"] = "outpost.local"
 	putCfg := env.api("PUT", "/api/config", cfgObj)
 	if putCfg.Code != http.StatusOK {
@@ -544,22 +547,513 @@ func TestUpdatesCheckAndApplyEndpoints(t *testing.T) {
 		t.Fatalf("unexpected update info: %+v", info)
 	}
 
-	body, _ := json.Marshal(map[string]string{"downloadUrl": info["downloadUrl"].(string)})
-	applyReq := httptest.NewRequest("POST", "/api/updates/apply", bytes.NewReader(body))
-	applyReq.Header.Set("X-Outpost-Desktop-Token", token)
-	applyReq.Header.Set("Content-Type", "application/json")
-	applyRec := httptest.NewRecorder()
-	h.ServeHTTP(applyRec, applyReq)
-	if applyRec.Code != http.StatusAccepted {
-		t.Fatalf("POST /api/updates/apply = %d (%s)", applyRec.Code, applyRec.Body.String())
+	// Reject untrusted/mismatched client-supplied downloadUrl.
+	badBody, _ := json.Marshal(map[string]string{"downloadUrl": "https://evil.example/payload.exe"})
+	badReq := httptest.NewRequest("POST", "/api/updates/apply", bytes.NewReader(badBody))
+	badReq.Header.Set("X-Outpost-Desktop-Token", token)
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("POST /api/updates/apply untrusted url = %d, want 400", badRec.Code)
+	}
+
+	// Empty body still applies the backend's verified release download URL.
+	emptyReq := httptest.NewRequest("POST", "/api/updates/apply", nil)
+	emptyReq.Header.Set("X-Outpost-Desktop-Token", token)
+	emptyRec := httptest.NewRecorder()
+	h.ServeHTTP(emptyRec, emptyReq)
+	if emptyRec.Code != http.StatusAccepted {
+		t.Fatalf("POST /api/updates/apply empty body = %d (%s), want 202", emptyRec.Code, emptyRec.Body.String())
 	}
 
 	select {
 	case dl := <-applied:
-		if !strings.HasSuffix(dl, updater.ManagerAssetName) {
-			t.Fatalf("unexpected download url: %q", dl)
+		if dl != info["downloadUrl"].(string) {
+			t.Fatalf("unexpected download url: got %q, want %q", dl, info["downloadUrl"])
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for ApplyUpdate callback")
+	}
+}
+
+func TestAdminSecurityCSPHTTPSConditionalSecureCookieAndSessionRevocation(t *testing.T) {
+	env := newTestEnv(t)
+
+	// CSP and security headers on UI and API responses.
+	uiResp := env.doReq("GET", "/", nil, nil, false)
+	csp := uiResp.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'self'") || !strings.Contains(csp, "script-src 'self'") {
+		t.Fatalf("unexpected CSP header: %q", csp)
+	}
+
+	// Setup rejects < 8-char password.
+	shortSetup := env.api("POST", "/api/auth/setup", map[string]any{
+		"username": "admin",
+		"password": "short",
+	})
+	if shortSetup.Code != http.StatusBadRequest {
+		t.Fatalf("short setup password = %d, want 400", shortSetup.Code)
+	}
+
+	// Concurrent setup requests are serialized: exactly one succeeds (201), rest 409.
+	const workers = 6
+	codes := make([]int, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rr := env.doReq("POST", "/api/auth/setup", map[string]any{
+				"username": fmt.Sprintf("admin%d", idx),
+				"password": "strong-password-123",
+			}, map[string]string{"X-Requested-With": "outpost-admin"}, false)
+			codes[idx] = rr.Code
+		}(i)
+	}
+	wg.Wait()
+	createdCount, conflictCount := 0, 0
+	for _, c := range codes {
+		if c == http.StatusCreated {
+			createdCount++
+		} else if c == http.StatusConflict {
+			conflictCount++
+		}
+	}
+	if createdCount != 1 || conflictCount != workers-1 {
+		t.Fatalf("concurrent setup codes = %v, want 1x201 and %dx409", codes, workers-1)
+	}
+
+	adminUser, err := env.st.FirstActiveAdmin()
+	if err != nil || adminUser == nil {
+		t.Fatalf("FirstActiveAdmin: %v", err)
+	}
+
+	// Plain HTTP login sets Secure=false so loopback HTTP works.
+	loginHTTP := env.api("POST", "/api/auth/login", map[string]any{
+		"username": adminUser.Username,
+		"password": "strong-password-123",
+	})
+	if loginHTTP.Code != http.StatusOK {
+		t.Fatalf("HTTP login = %d (%s)", loginHTTP.Code, loginHTTP.Body.String())
+	}
+	httpCookies := loginHTTP.Result().Cookies()
+	if len(httpCookies) == 0 || httpCookies[0].Secure {
+		t.Fatalf("expected non-Secure cookie over plain HTTP: %+v", httpCookies)
+	}
+
+	// Server-side revocation on logout: replaying the old cookie must return 401.
+	env.cookies = httpCookies
+	if r := env.api("GET", "/api/status", nil); r.Code != http.StatusOK {
+		t.Fatalf("status before logout = %d", r.Code)
+	}
+	if r := env.api("POST", "/api/auth/logout", nil); r.Code != http.StatusOK {
+		t.Fatalf("logout = %d", r.Code)
+	}
+	// Replay the SAME old cookie after logout.
+	if r := env.api("GET", "/api/status", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("replayed cookie after logout = %d, want 401", r.Code)
+	}
+
+	// Server-side revocation on password reset (and min 8-char password enforcement).
+	login2 := env.api("POST", "/api/auth/login", map[string]any{
+		"username": adminUser.Username,
+		"password": "strong-password-123",
+	})
+	if login2.Code != http.StatusOK {
+		t.Fatalf("re-login = %d", login2.Code)
+	}
+	env.cookies = login2.Result().Cookies()
+	if r := env.api("POST", fmt.Sprintf("/api/users/%d/password", adminUser.ID), map[string]any{"password": "1234567"}); r.Code != http.StatusBadRequest {
+		t.Fatalf("short reset password = %d, want 400", r.Code)
+	}
+	if r := env.api("POST", fmt.Sprintf("/api/users/%d/password", adminUser.ID), map[string]any{"password": "new-strong-password"}); r.Code != http.StatusOK {
+		t.Fatalf("reset password = %d (%s)", r.Code, r.Body.String())
+	}
+	// Old cookie is immediately invalidated after password reset.
+	if r := env.api("GET", "/api/status", nil); r.Code != http.StatusUnauthorized {
+		t.Fatalf("cookie after password reset = %d, want 401", r.Code)
+	}
+
+	// Server-side revocation on user disable (survives re-enable).
+	login3 := env.api("POST", "/api/auth/login", map[string]any{
+		"username": adminUser.Username,
+		"password": "new-strong-password",
+	})
+	env.cookies = login3.Result().Cookies()
+	createAdmin2 := env.api("POST", "/api/users", map[string]any{
+		"username": "second-admin",
+		"password": "admin2-password",
+		"role":     "A",
+	})
+	if createAdmin2.Code != http.StatusCreated {
+		t.Fatalf("create second-admin = %d (%s)", createAdmin2.Code, createAdmin2.Body.String())
+	}
+	admin2ID := int64(decodeMap(t, createAdmin2)["user"].(map[string]any)["id"].(float64))
+	loginAdmin2 := env.doReq("POST", "/api/auth/login", map[string]any{
+		"username": "second-admin",
+		"password": "admin2-password",
+	}, map[string]string{"X-Requested-With": "outpost-admin"}, false)
+	if loginAdmin2.Code != http.StatusOK {
+		t.Fatalf("login admin2 = %d", loginAdmin2.Code)
+	}
+	admin2Cookies := loginAdmin2.Result().Cookies()
+
+	// Disable admin2, then re-enable admin2.
+	if r := env.api("PUT", fmt.Sprintf("/api/users/%d", admin2ID), map[string]any{
+		"displayName": "Admin 2",
+		"role":        "A",
+		"isActive":    false,
+	}); r.Code != http.StatusOK {
+		t.Fatalf("disable admin2 = %d", r.Code)
+	}
+	if r := env.api("PUT", fmt.Sprintf("/api/users/%d", admin2ID), map[string]any{
+		"displayName": "Admin 2",
+		"role":        "A",
+		"isActive":    true,
+	}); r.Code != http.StatusOK {
+		t.Fatalf("re-enable admin2 = %d", r.Code)
+	}
+	// Old admin2 cookie remains revoked even after re-enable.
+	reqCheck := httptest.NewRequest("GET", "/api/status", nil)
+	for _, ck := range admin2Cookies {
+		reqCheck.AddCookie(ck)
+	}
+	recCheck := httptest.NewRecorder()
+	env.handler.ServeHTTP(recCheck, reqCheck)
+	if recCheck.Code != http.StatusUnauthorized {
+		t.Fatalf("admin2 old cookie after disable+reenable = %d, want 401", recCheck.Code)
+	}
+
+	// Admin HTTPS server: verifies timeouts, TLS handshake, and Secure=true cookie.
+	tlsCfg, err := env.ctrl.TLSConfig()
+	if err != nil || tlsCfg == nil {
+		t.Fatalf("ctrl.TLSConfig: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ln, srv, err := admin.StartHTTPServerWithTLS(ctx, "127.0.0.1:0", env.handler, tlsCfg)
+	if err != nil {
+		t.Fatalf("StartHTTPServerWithTLS: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 {
+		t.Fatalf("expected all HTTP server timeouts set, got %+v", srv)
+	}
+
+	httpsClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		},
+	}
+	loginBody, _ := json.Marshal(map[string]any{
+		"username": adminUser.Username,
+		"password": "new-strong-password",
+	})
+	httpsReq, err := http.NewRequest("POST", "https://"+ln.Addr().String()+"/api/auth/login", bytes.NewReader(loginBody))
+	if err != nil {
+		t.Fatalf("NewRequest: %v", err)
+	}
+	httpsReq.Header.Set("Content-Type", "application/json")
+	httpsReq.Header.Set("X-Requested-With", "outpost-admin")
+	httpsResp, err := httpsClient.Do(httpsReq)
+	if err != nil {
+		t.Fatalf("HTTPS login request: %v", err)
+	}
+	defer httpsResp.Body.Close()
+	if httpsResp.StatusCode != http.StatusOK {
+		t.Fatalf("HTTPS login status = %d", httpsResp.StatusCode)
+	}
+	tlsCookies := httpsResp.Cookies()
+	if len(tlsCookies) == 0 || !tlsCookies[0].Secure {
+		t.Fatalf("expected Secure=true cookie over HTTPS: %+v", tlsCookies)
+	}
+}
+
+func TestAdminSetupConcurrencyAndPasswordMinLength(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Password shorter than 8 characters is rejected.
+	shortResp := env.api("POST", "/api/auth/setup", map[string]any{
+		"username": "admin",
+		"password": "short",
+	})
+	if shortResp.Code != http.StatusBadRequest {
+		t.Fatalf("short setup password status = %d, want 400", shortResp.Code)
+	}
+	if csp := shortResp.Header().Get("Content-Security-Policy"); csp == "" {
+		t.Fatal("missing Content-Security-Policy header on admin response")
+	}
+
+	// Concurrent setup requests: exactly one succeeds (201), others get 409 Conflict.
+	const workers = 5
+	codes := make(chan int, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			r := env.api("POST", "/api/auth/setup", map[string]any{
+				"username": fmt.Sprintf("admin%d", idx),
+				"password": "strong-password-123",
+			})
+			codes <- r.Code
+		}(i)
+	}
+	wg.Wait()
+	close(codes)
+
+	created := 0
+	conflicts := 0
+	for code := range codes {
+		switch code {
+		case http.StatusCreated:
+			created++
+		case http.StatusConflict:
+			conflicts++
+		default:
+			t.Fatalf("unexpected concurrent setup status %d", code)
+		}
+	}
+	if created != 1 || conflicts != workers-1 {
+		t.Fatalf("concurrent setup results: created=%d conflicts=%d, want 1 and %d", created, conflicts, workers-1)
+	}
+}
+
+func TestAdminLiveSessionInvalidationStorageRoomValidationAndAudit(t *testing.T) {
+	env := newTestEnv(t)
+
+	setupResp := env.api("POST", "/api/auth/setup", map[string]any{
+		"username": "admin",
+		"password": "admin-password-123",
+	})
+	if setupResp.Code != http.StatusCreated {
+		t.Fatalf("setup = %d", setupResp.Code)
+	}
+	env.cookies = setupResp.Result().Cookies()
+
+	// Create two users: bob (admin) and carol (regular, will be disabled).
+	bobResp := env.api("POST", "/api/users", map[string]any{
+		"username":    "bob",
+		"displayName": "Bob",
+		"password":    "bob-password-123",
+		"role":        "A",
+	})
+	if bobResp.Code != http.StatusCreated {
+		t.Fatalf("create bob = %d (%s)", bobResp.Code, bobResp.Body.String())
+	}
+	bobID := int64(decodeMap(t, bobResp)["user"].(map[string]any)["id"].(float64))
+
+	carolResp := env.api("POST", "/api/users", map[string]any{
+		"username":    "carol",
+		"displayName": "Carol",
+		"password":    "carol-pass-123",
+		"role":        "",
+	})
+	if carolResp.Code != http.StatusCreated {
+		t.Fatalf("create carol = %d", carolResp.Code)
+	}
+	carolID := int64(decodeMap(t, carolResp)["user"].(map[string]any)["id"].(float64))
+
+	// Connect Bob over XMPP, then demote Bob via PUT /api/users/{id} and verify live snapshot updates,
+	// then reset Bob's password and verify his live XMPP session is disconnected.
+	bobConn := dialAndBindXMPP(t, env.ctrl.ListenAddr(), "bob", "bob-password-123", "desk")
+	defer bobConn.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.ctrl.Server().ListSessions()) == 1 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	demoteResp := env.api("PUT", fmt.Sprintf("/api/users/%d", bobID), map[string]any{
+		"displayName": "Bob Demoted",
+		"role":        "",
+		"isActive":    true,
+	})
+	if demoteResp.Code != http.StatusOK {
+		t.Fatalf("demote bob = %d (%s)", demoteResp.Code, demoteResp.Body.String())
+	}
+	sessList := env.ctrl.Server().ListSessions()
+	if len(sessList) != 1 || sessList[0].DisplayName != "Bob Demoted" {
+		t.Fatalf("expected refreshed live session display name, got %+v", sessList)
+	}
+
+	pwResp := env.api("POST", fmt.Sprintf("/api/users/%d/password", bobID), map[string]any{
+		"password": "bob-new-password-456",
+	})
+	if pwResp.Code != http.StatusOK {
+		t.Fatalf("reset password = %d (%s)", pwResp.Code, pwResp.Body.String())
+	}
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(env.ctrl.Server().ListSessions()) == 0 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if got := len(env.ctrl.Server().ListSessions()); got != 0 {
+		t.Fatalf("live XMPP session survived password reset: %d active", got)
+	}
+
+	// Disable Carol so we can test room validation rejecting disabled users.
+	if r := env.api("PUT", fmt.Sprintf("/api/users/%d", carolID), map[string]any{
+		"displayName": "Carol",
+		"role":        "",
+		"isActive":    false,
+	}); r.Code != http.StatusOK {
+		t.Fatalf("disable carol = %d", r.Code)
+	}
+
+	// Create room, then test room update guards (disabled user, 0 members, 0 owners) and unarchive.
+	if r := env.api("POST", "/api/rooms", map[string]any{
+		"key":     "ops@conference.a",
+		"name":    "Ops",
+		"ownerId": 1,
+		"members": []map[string]any{{"userId": bobID, "role": "M"}},
+	}); r.Code != http.StatusCreated {
+		t.Fatalf("create ops room = %d (%s)", r.Code, r.Body.String())
+	}
+	if r := env.api("PUT", "/api/rooms/ops%40conference.a", map[string]any{
+		"name":    "Ops",
+		"members": []map[string]any{{"userId": 1, "role": "O"}, {"userId": carolID, "role": "M"}},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("disabled room member status = %d, want 400", r.Code)
+	}
+	if r := env.api("PUT", "/api/rooms/ops%40conference.a", map[string]any{
+		"name":    "Ops",
+		"members": []map[string]any{},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("0-member room status = %d, want 400", r.Code)
+	}
+	if r := env.api("PUT", "/api/rooms/ops%40conference.a", map[string]any{
+		"name":    "Ops",
+		"members": []map[string]any{{"userId": bobID, "role": "M"}},
+	}); r.Code != http.StatusBadRequest {
+		t.Fatalf("0-owner room status = %d, want 400", r.Code)
+	}
+	if r := env.api("DELETE", "/api/rooms/ops%40conference.a", nil); r.Code != http.StatusOK {
+		t.Fatalf("archive room = %d", r.Code)
+	}
+	unarchResp := env.api("POST", "/api/rooms/ops%40conference.a/unarchive", nil)
+	if unarchResp.Code != http.StatusOK {
+		t.Fatalf("unarchive room = %d (%s)", unarchResp.Code, unarchResp.Body.String())
+	}
+	if rm := decodeMap(t, unarchResp)["room"].(map[string]any); rm["isActive"] != true {
+		t.Fatalf("unarchived room not active: %+v", rm)
+	}
+
+	// Storage: tmpBytes/tmpFiles, offline file metadata, expired-only purge, per-file delete, per-user offline message clear.
+	tmpDir := filepath.Join(env.dir, "tmp")
+	_ = os.MkdirAll(tmpDir, 0o700)
+	_ = os.WriteFile(filepath.Join(tmpDir, "photos-1.zip"), []byte("123456"), 0o600)
+
+	filesDir := filepath.Join(env.dir, "files")
+	_ = os.MkdirAll(filesDir, 0o700)
+	expPath := filepath.Join(filesDir, "exp.bin")
+	livePath := filepath.Join(filesDir, "live.bin")
+	_ = os.WriteFile(expPath, []byte("expired"), 0o600)
+	_ = os.WriteFile(livePath, []byte("live-payload"), 0o600)
+
+	siStanza := `<iq id='o_live' type='set' from='1@a' to='2@a'><si xmlns='http://jabber.org/protocol/si' id='s2'><file xmlns='http://jabber.org/protocol/si/profile/file-transfer' name='report.pdf' size='12'/></si></iq>`
+	_ = env.st.QueueOfflineFile(bobID, "1@a", `<iq id='o_exp'/>`, store.OfflineFile{
+		OfferID:   "o_exp",
+		TargetUID: bobID,
+		Path:      expPath,
+		Size:      7,
+		Hash:      "h1",
+		SID:       "s1",
+		CreatedAt: time.Now().UTC().Add(-48 * time.Hour).Format(time.RFC3339),
+		ExpiresAt: time.Now().UTC().Add(-1 * time.Hour).Format(time.RFC3339),
+	})
+	_ = env.st.QueueOfflineFile(bobID, "1@a", siStanza, store.OfflineFile{
+		OfferID:   "o_live",
+		TargetUID: bobID,
+		Path:      livePath,
+		Size:      12,
+		Hash:      "h2",
+		SID:       "s2",
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+		ExpiresAt: time.Now().UTC().Add(24 * time.Hour).Format(time.RFC3339),
+	})
+
+	stor := decodeMap(t, env.api("GET", "/api/storage", nil))
+	if stor["tmpBytes"].(float64) != 6 || stor["tmpFiles"].(float64) != 1 {
+		t.Fatalf("unexpected tmp stats: tmpBytes=%v tmpFiles=%v", stor["tmpBytes"], stor["tmpFiles"])
+	}
+	offList := stor["offlineFiles"].([]any)
+	foundReport := false
+	for _, raw := range offList {
+		m := raw.(map[string]any)
+		if m["id"] == "o_live" {
+			if m["fileName"] != "report.pdf" || m["senderName"] != "admin" || m["recipientName"] != "Bob Demoted" {
+				t.Fatalf("unexpected offline file metadata: %+v", m)
+			}
+			foundReport = true
+		}
+	}
+	if !foundReport {
+		t.Fatalf("o_live not found in GET /api/storage: %+v", offList)
+	}
+
+	// Purge expired only (all: false) removes o_exp and leaves o_live intact.
+	purgeExp := decodeMap(t, env.api("POST", "/api/storage/purge-offline-files", map[string]any{"all": false}))
+	if purgeExp["removed"].(float64) != 1 {
+		t.Fatalf("purge expired removed = %v, want 1", purgeExp["removed"])
+	}
+	if _, err := os.Stat(expPath); !os.IsNotExist(err) {
+		t.Fatal("expired file not deleted from disk")
+	}
+	if _, err := os.Stat(livePath); err != nil {
+		t.Fatal("live file should not have been deleted by expired-only purge")
+	}
+
+	// Per-file delete removes o_live.
+	delOne := env.api("DELETE", "/api/storage/offline-files/o_live", nil)
+	if delOne.Code != http.StatusOK {
+		t.Fatalf("DELETE offline file = %d (%s)", delOne.Code, delOne.Body.String())
+	}
+	if _, err := os.Stat(livePath); !os.IsNotExist(err) {
+		t.Fatal("per-file delete did not remove file from disk")
+	}
+
+	// Per-user clear-offline-messages endpoint.
+	_ = env.st.QueueOffline(bobID, "1@a", "<message>queued</message>")
+	clrUser := env.api("POST", fmt.Sprintf("/api/users/%d/clear-offline-messages", bobID), nil)
+	if clrUser.Code != http.StatusOK || decodeMap(t, clrUser)["removed"].(float64) != 1 {
+		t.Fatalf("clear user offline messages = %d (%s)", clrUser.Code, clrUser.Body.String())
+	}
+
+	// Delete user removes user photo file from disk.
+	userPhotoPath := filepath.Join(env.dir, "photos", "users", fmt.Sprintf("%d.jpg", carolID))
+	_ = os.MkdirAll(filepath.Dir(userPhotoPath), 0o700)
+	_ = os.WriteFile(userPhotoPath, []byte{0xFF, 0xD8, 0xFF}, 0o600)
+	if r := env.api("DELETE", fmt.Sprintf("/api/users/%d", carolID), nil); r.Code != http.StatusOK {
+		t.Fatalf("DELETE carol = %d", r.Code)
+	}
+	if _, err := os.Stat(userPhotoPath); !os.IsNotExist(err) {
+		t.Fatal("DELETE user did not remove user photo file from disk")
+	}
+
+	// Verify GET /api/status has fullRestartRequired + admin fields, and GET /api/logs has audit entries.
+	status := decodeMap(t, env.api("GET", "/api/status", nil))
+	if _, ok := status["fullRestartRequired"]; !ok {
+		t.Fatalf("GET /api/status missing fullRestartRequired: %+v", status)
+	}
+	if _, ok := status["adminTLS"]; !ok {
+		t.Fatalf("GET /api/status missing adminTLS: %+v", status)
+	}
+	logsResp := decodeMap(t, env.api("GET", "/api/logs", nil))
+	auditCount := 0
+	for _, raw := range logsResp["lines"].([]any) {
+		entry := raw.(map[string]any)
+		if entry["level"] == "audit" && strings.Contains(entry["message"].(string), "[audit]") {
+			auditCount++
+		}
+	}
+	if auditCount < 5 {
+		t.Fatalf("expected >= 5 audit log entries, got %d", auditCount)
 	}
 }

@@ -3,7 +3,9 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -188,5 +190,121 @@ func TestMigrateFromLegacyV0Database(t *testing.T) {
 	}
 	if err := st.QueueOffline(999, "1@a/om", "<message/>"); err == nil {
 		t.Fatal("expected FK enforcement after v0 migration")
+	}
+}
+
+func TestOfflineQueueByteCapAndPBKDF2Semaphore(t *testing.T) {
+	if MaxOfflineBytesPerUser != 64<<20 {
+		t.Fatalf("MaxOfflineBytesPerUser = %d, want %d", MaxOfflineBytesPerUser, 64<<20)
+	}
+	if wantCap := max(2, runtime.NumCPU()); cap(pbkdf2Sem) != wantCap {
+		t.Fatalf("cap(pbkdf2Sem) = %d, want %d", cap(pbkdf2Sem), wantCap)
+	}
+
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+	uid, err := st.CreateUser(User{Username: "capuser"}, "secret-pass")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+	st.maxOfflineBytesPerUser = 200
+
+	msg := "<message>" + strings.Repeat("a", 80) + "</message>" // 99 bytes
+	if err := st.QueueOffline(uid, "1@a", msg); err != nil {
+		t.Fatalf("first QueueOffline: %v", err)
+	}
+	if err := st.QueueOffline(uid, "1@a", msg); err != nil {
+		t.Fatalf("second QueueOffline: %v", err)
+	}
+	// Third message pushes total bytes to 297 > 200 even though count is only 2.
+	if err := st.QueueOffline(uid, "1@a", msg); !errors.Is(err, ErrOfflineQueueFull) {
+		t.Fatalf("third QueueOffline err = %v, want ErrOfflineQueueFull", err)
+	}
+	if err := st.QueueOfflineFile(uid, "1@a", msg, OfflineFile{
+		OfferID:   "o1",
+		TargetUID: uid,
+		Path:      "p",
+		Size:      10,
+		Hash:      "h",
+		SID:       "s",
+		CreatedAt: "2026-01-01T00:00:00Z",
+		ExpiresAt: "2026-01-02T00:00:00Z",
+	}); !errors.Is(err, ErrOfflineQueueFull) {
+		t.Fatalf("QueueOfflineFile over byte cap err = %v, want ErrOfflineQueueFull", err)
+	}
+}
+
+func TestWALConcurrentReadersAndUserSettingsCap(t *testing.T) {
+	dir := t.TempDir()
+	st, err := Open(filepath.Join(dir, "wal.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer st.Close()
+
+	uid, err := st.CreateUser(User{Username: "alice", DisplayName: "Alice"}, "secret")
+	if err != nil {
+		t.Fatalf("CreateUser: %v", err)
+	}
+
+	// Verify v8 indexes exist.
+	for _, idx := range []string{"idx_read_receipts_user_updated", "idx_room_readers_owner_msg"} {
+		var name string
+		if err := st.db.QueryRow(`SELECT name FROM sqlite_master WHERE type='index' AND name=?`, idx).Scan(&name); err != nil {
+			t.Fatalf("missing expected index %s: %v", idx, err)
+		}
+	}
+
+	// Concurrent readers and writers on WAL DB should not hit SQLITE_BUSY.
+	errCh := make(chan error, 16)
+	for w := 0; w < 2; w++ {
+		go func(worker int) {
+			for i := 0; i < 25; i++ {
+				if _, err := st.InsertMessageIfAbsent(&StoredMessage{
+					MsgID:     fmt.Sprintf("w%d_%d", worker, i),
+					ConvoType: "dm",
+					ConvoKey:  fmt.Sprintf("%d:%d", uid, uid),
+					SenderID:  uid,
+					Body:      "concurrent",
+				}, nil); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}(w)
+	}
+	for r := 0; r < 6; r++ {
+		go func() {
+			for i := 0; i < 25; i++ {
+				if _, err := st.ListMessagesForUserSince(uid, "2000-01-01 00:00:00", 50); err != nil {
+					errCh <- err
+					return
+				}
+			}
+			errCh <- nil
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		if err := <-errCh; err != nil {
+			t.Fatalf("concurrent WAL error: %v", err)
+		}
+	}
+
+	// User settings row & size cap enforcement.
+	if err := st.UpsertUserSettings(uid, map[string]string{
+		"huge": strings.Repeat("x", MaxUserSettingValueBytes+1),
+	}, ""); !errors.Is(err, ErrUserSettingsLimitExceeded) {
+		t.Fatalf("oversized setting value err = %v, want ErrUserSettingsLimitExceeded", err)
+	}
+	bigMap := make(map[string]string, MaxUserSettingsPerUser+1)
+	for i := 0; i <= MaxUserSettingsPerUser; i++ {
+		bigMap[fmt.Sprintf("k%04d", i)] = `"v"`
+	}
+	if err := st.UpsertUserSettings(uid, bigMap, ""); !errors.Is(err, ErrUserSettingsLimitExceeded) {
+		t.Fatalf("over-row-cap settings err = %v, want ErrUserSettingsLimitExceeded", err)
 	}
 }

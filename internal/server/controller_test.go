@@ -171,3 +171,77 @@ func TestControllerSessionsAndDisconnect(t *testing.T) {
 	c1.expectClosed()
 	c2.expectClosed()
 }
+
+func TestControllerHotVsFullRestartAndTLSSANs(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	st, err := store.Open(filepath.Join(dir, "outpost-server.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer st.Close()
+
+	cfg := config.Default()
+	cfg.DataDir = dir
+	cfg.Listen = "127.0.0.1:0"
+	cfg.RelayListen = "127.0.0.1:0"
+	cfg.RelayTLSListen = "127.0.0.1:0"
+	cfg.NoRelay = false
+	ctrl := NewController(cfgPath, cfg, st, nil)
+	if err := ctrl.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = ctrl.Stop(ctx)
+	})
+
+	// TLSInfo exposes SANs.
+	tlsInfo := ctrl.TLSInfo()
+	if len(tlsInfo.SANs) == 0 {
+		t.Fatalf("expected non-empty TLS SANs: %+v", tlsInfo)
+	}
+
+	// CompanyName requires hot restart, NOT full restart.
+	next := ctrl.Config()
+	next.CompanyName = "Acme Co"
+	rr, err := ctrl.UpdateConfig(next)
+	if err != nil {
+		t.Fatalf("UpdateConfig companyName: %v", err)
+	}
+	if !rr || !ctrl.RestartRequired() || ctrl.FullRestartRequired() {
+		t.Fatalf("after CompanyName update: rr=%v restartRequired=%v fullRestartRequired=%v", rr, ctrl.RestartRequired(), ctrl.FullRestartRequired())
+	}
+
+	// AdminListen requires full process restart, and Controller.Restart MUST NOT clear fullRestartRequired.
+	next2 := ctrl.Config()
+	next2.AdminListen = "127.0.0.1:15129"
+	if _, err := ctrl.UpdateConfig(next2); err != nil {
+		t.Fatalf("UpdateConfig adminListen: %v", err)
+	}
+	if !ctrl.FullRestartRequired() {
+		t.Fatal("expected fullRestartRequired=true after AdminListen change")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := ctrl.Restart(ctx); err != nil {
+		t.Fatalf("Restart: %v", err)
+	}
+	if ctrl.RestartRequired() {
+		t.Fatal("expected restartRequired=false after Restart")
+	}
+	if !ctrl.FullRestartRequired() {
+		t.Fatal("Controller.Restart must NOT clear fullRestartRequired")
+	}
+
+	// Non-loopback plain HTTP admin without allowPlaintextAdmin or adminTls is rejected.
+	badAdmin := ctrl.Config()
+	badAdmin.AdminListen = "0.0.0.0:15123"
+	badAdmin.AdminTLS = false
+	badAdmin.AllowPlaintextAdmin = false
+	if _, err := ctrl.UpdateConfig(badAdmin); err == nil {
+		t.Fatal("expected non-loopback plain HTTP admin config to be rejected")
+	}
+}

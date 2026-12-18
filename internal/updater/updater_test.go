@@ -176,3 +176,116 @@ func TestDownloadAndApplyVerifiesPEAndChecksumAndSwaps(t *testing.T) {
 		t.Fatalf("unexpected stages: %v", stages)
 	}
 }
+
+func TestDownloadAndApplyFailsClosedOnChecksumAndRedirectsAndSize(t *testing.T) {
+	payload := append([]byte("MZ"), []byte("new-manager-binary-payload")...)
+	sum := sha256.Sum256(payload)
+	goodHash := hex.EncodeToString(sum[:])
+
+	evilSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer evilSrv.Close()
+
+	mode := "missing-sums"
+	dlSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, ManagerAssetName):
+			if mode == "redirect-evil" {
+				http.Redirect(w, r, evilSrv.URL+"/payload.exe", http.StatusFound)
+				return
+			}
+			_, _ = w.Write(payload)
+		case strings.HasSuffix(r.URL.Path, "SHA256SUMS.txt"):
+			switch mode {
+			case "missing-sums":
+				w.WriteHeader(http.StatusNotFound)
+			case "missing-entry":
+				_, _ = w.Write([]byte(goodHash + "  some-other-file.exe\n"))
+			case "redirect-sums-evil":
+				http.Redirect(w, r, evilSrv.URL+"/SHA256SUMS.txt", http.StatusFound)
+			default:
+				_, _ = w.Write([]byte(goodHash + "  " + ManagerAssetName + "\n"))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer dlSrv.Close()
+
+	u, _ := url.Parse(dlSrv.URL)
+	c := NewClient()
+	c.HTTPClient = dlSrv.Client()
+	c.AllowedHosts = []string{u.Host}
+
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "OutpostServerManager.exe")
+	if err := os.WriteFile(exePath, []byte("MZold"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dlURL := dlSrv.URL + "/releases/download/v0.4.2/" + ManagerAssetName
+
+	for _, tc := range []string{"missing-sums", "missing-entry", "redirect-evil", "redirect-sums-evil"} {
+		mode = tc
+		if err := c.downloadAndApplyToPath(context.Background(), dlURL, exePath, nil, nil, nil, false); err == nil {
+			t.Fatalf("case %q: expected failure, got nil", tc)
+		}
+		if _, err := os.Stat(exePath + ".new"); !os.IsNotExist(err) {
+			t.Fatalf("case %q: leftover .new file not deleted", tc)
+		}
+		gotOld, _ := os.ReadFile(exePath)
+		if string(gotOld) != "MZold" {
+			t.Fatalf("case %q: original exe altered: %q", tc, gotOld)
+		}
+	}
+
+	// Size cap rejects oversized downloads and deletes temp file.
+	mode = "ok"
+	c.MaxBytes = 8
+	if err := c.downloadAndApplyToPath(context.Background(), dlURL, exePath, nil, nil, nil, false); err == nil {
+		t.Fatal("expected size cap error")
+	}
+	if _, err := os.Stat(exePath + ".new"); !os.IsNotExist(err) {
+		t.Fatal("leftover .new file after size cap rejection")
+	}
+}
+
+func TestDownloadAndRedirectAllowlistPolicy(t *testing.T) {
+	c := NewClient()
+	good := "https://github.com/angelolandingin-dev/outpost-server/releases/download/v0.4.2/" + ManagerAssetName
+	if !c.IsAllowedDownloadURL(good) {
+		t.Fatalf("expected %q allowed", good)
+	}
+	badURLs := []string{
+		"http://github.com/angelolandingin-dev/outpost-server/releases/download/v0.4.2/" + ManagerAssetName,
+		"https://github.com/attacker/evil/releases/download/v0.4.2/" + ManagerAssetName,
+		"https://github.com/angelolandingin-dev/outpost-server/releases/download/v0.4.2/../../evil.exe",
+		"https://evil.example/Outpost-Server-Manager-windows-amd64.exe",
+		good + "?x=1",
+	}
+	for _, raw := range badURLs {
+		if c.IsAllowedDownloadURL(raw) {
+			t.Fatalf("expected %q rejected", raw)
+		}
+	}
+	for _, host := range []string{
+		"https://github.com/a/b",
+		"https://objects.githubusercontent.com/x",
+		"https://release-assets.githubusercontent.com/x",
+		"https://github-releases.githubusercontent.com/x",
+	} {
+		u, _ := url.Parse(host)
+		if !c.isAllowedRedirectURL(u) {
+			t.Fatalf("expected redirect host %q allowed", host)
+		}
+	}
+	for _, host := range []string{
+		"http://objects.githubusercontent.com/x",
+		"https://evil.example/x",
+	} {
+		u, _ := url.Parse(host)
+		if c.isAllowedRedirectURL(u) {
+			t.Fatalf("expected redirect host %q rejected", host)
+		}
+	}
+}
