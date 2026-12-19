@@ -550,19 +550,35 @@ func (c *Conn) writeNode(n *xmlstream.Node) error {
 	return c.writeRaw(n.Serialize())
 }
 
+func (s *Server) readTimeouts() (preAuth, idle time.Duration) {
+	s.mu.Lock()
+	preAuth = s.preAuthTimeout
+	idle = s.idleTimeout
+	s.mu.Unlock()
+	return preAuth, idle
+}
+
+func (s *Server) getAuthLimiter() *authRateLimiter {
+	s.mu.Lock()
+	l := s.authLimiter
+	s.mu.Unlock()
+	return l
+}
+
 func (c *Conn) readLoop() {
 	r := xmlstream.NewReader(c.br)
-	preAuthDeadline := time.Now().Add(c.srv.preAuthTimeout)
+	preAuthTimeout, idleTimeout := c.srv.readTimeouts()
+	preAuthDeadline := time.Now().Add(preAuthTimeout)
 	for {
 		c.stateMu.Lock()
 		authed := c.authenticated
 		nc := c.nc
 		c.stateMu.Unlock()
 		if nc != nil {
-			if !authed && c.srv.preAuthTimeout > 0 {
+			if !authed && preAuthTimeout > 0 {
 				_ = nc.SetReadDeadline(preAuthDeadline)
-			} else if authed && c.srv.idleTimeout > 0 {
-				_ = nc.SetReadDeadline(time.Now().Add(c.srv.idleTimeout))
+			} else if authed && idleTimeout > 0 {
+				_ = nc.SetReadDeadline(time.Now().Add(idleTimeout))
 			}
 		}
 
