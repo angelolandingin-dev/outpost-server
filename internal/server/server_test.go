@@ -751,8 +751,10 @@ func TestGracefulShutdownClosesActiveConns(t *testing.T) {
 
 func TestConnectionCapsGlobalAndPerIP(t *testing.T) {
 	srv, addr, _ := startTestServer(t)
+	srv.mu.Lock()
 	srv.maxConns = 4
 	srv.maxConnsPerIP = 2
+	srv.mu.Unlock()
 
 	c1 := dialClient(t, addr)
 	c1.send(`<stream:stream to='a' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`)
@@ -796,14 +798,18 @@ func TestConnectionCapsGlobalAndPerIP(t *testing.T) {
 func TestPreAuthAndIdleReadDeadlines(t *testing.T) {
 	// Unauthenticated peer is disconnected after preAuthTimeout.
 	srv1, addr1, _ := startTestServer(t)
+	srv1.mu.Lock()
 	srv1.preAuthTimeout = 150 * time.Millisecond
+	srv1.mu.Unlock()
 	unauthed := dialClient(t, addr1)
 	unauthed.expectClosed()
 
 	// Authenticated peer stays alive while sending traffic, then closes when idle.
 	srv2, addr2, _ := startTestServer(t)
+	srv2.mu.Lock()
 	srv2.preAuthTimeout = 5 * time.Second
 	srv2.idleTimeout = 200 * time.Millisecond
+	srv2.mu.Unlock()
 	tc := dialClient(t, addr2)
 	tc.login("alice", "alice-pass", "om")
 	for i := 0; i < 3; i++ {
@@ -818,7 +824,9 @@ func TestPreAuthAndIdleReadDeadlines(t *testing.T) {
 
 func TestXMPPAuthRateLimiter(t *testing.T) {
 	srv, addr, _ := startTestServer(t)
+	srv.mu.Lock()
 	srv.authLimiter = newAuthRateLimiter(3, 2, time.Minute, 64)
+	srv.mu.Unlock()
 
 	badAlice := base64.StdEncoding.EncodeToString([]byte("\x00alice\x00wrong"))
 	badBob := base64.StdEncoding.EncodeToString([]byte("\x00bob\x00wrong"))

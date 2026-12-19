@@ -174,7 +174,8 @@ func (c *Conn) handleAuth(n *xmlstream.Node) bool {
 		return false
 	}
 	ip := peerHost(c.remoteAddr())
-	if !c.srv.authLimiter.allow(ip, "") {
+	limiter := c.srv.getAuthLimiter()
+	if !limiter.allow(ip, "") {
 		c.srv.Log.Printf("auth rate-limited remote=%s", c.remoteAddr())
 		c.saslFailure("temporary-auth-failure", "")
 		c.CloseAfterFlush()
@@ -182,21 +183,21 @@ func (c *Conn) handleAuth(n *xmlstream.Node) bool {
 	}
 	mech := strings.ToUpper(strings.TrimSpace(n.Get("mechanism")))
 	if mech != "PLAIN" {
-		c.srv.authLimiter.recordFailure(ip, "")
+		limiter.recordFailure(ip, "")
 		c.saslFailure("invalid-mechanism", "")
 		c.recordAuthFailure()
 		return false
 	}
 	decoded, err := base64.StdEncoding.DecodeString(strings.TrimSpace(n.Text))
 	if err != nil {
-		c.srv.authLimiter.recordFailure(ip, "")
+		limiter.recordFailure(ip, "")
 		c.saslFailure("incorrect-encoding", "")
 		c.recordAuthFailure()
 		return false
 	}
 	parts := strings.Split(string(decoded), "\x00")
 	if len(parts) < 3 {
-		c.srv.authLimiter.recordFailure(ip, "")
+		limiter.recordFailure(ip, "")
 		c.saslFailure("not-authorized", "")
 		c.recordAuthFailure()
 		return false
@@ -208,7 +209,7 @@ func (c *Conn) handleAuth(n *xmlstream.Node) bool {
 		deviceID = strings.TrimSpace(parts[4])
 	}
 
-	if !c.srv.authLimiter.allow(ip, login) {
+	if !limiter.allow(ip, login) {
 		c.srv.Log.Printf("auth rate-limited user=%q remote=%s", login, c.remoteAddr())
 		c.saslFailure("temporary-auth-failure", "")
 		c.CloseAfterFlush()
@@ -217,13 +218,13 @@ func (c *Conn) handleAuth(n *xmlstream.Node) bool {
 
 	user, err := c.srv.st.VerifyPassword(login, password)
 	if err != nil {
-		c.srv.authLimiter.recordFailure(ip, login)
+		limiter.recordFailure(ip, login)
 		c.srv.Log.Printf("auth failed user=%q remote=%s", login, c.remoteAddr())
 		c.saslFailure("not-authorized", "")
 		c.recordAuthFailure()
 		return false
 	}
-	c.srv.authLimiter.resetAccount(login)
+	limiter.resetAccount(login)
 
 	userCopy := *user
 	c.stateMu.Lock()
