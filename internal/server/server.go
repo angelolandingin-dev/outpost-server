@@ -307,14 +307,16 @@ func (s *Server) handleConn(nc net.Conn) {
 		return
 	}
 	if s.maxConns > 0 && len(s.allActive) >= s.maxConns {
+		maxC := s.maxConns
 		s.mu.Unlock()
-		s.Log.Printf("warning: rejecting connection from %s: global max connections (%d) reached", peerAddr, s.maxConns)
+		s.Log.Printf("warning: rejecting connection from %s: global max connections (%d) reached", peerAddr, maxC)
 		_ = nc.Close()
 		return
 	}
 	if peerIP != "" && s.maxConnsPerIP > 0 && s.connsByIP[peerIP] >= s.maxConnsPerIP {
+		maxIP := s.maxConnsPerIP
 		s.mu.Unlock()
-		s.Log.Printf("warning: rejecting connection from %s: per-IP max connections (%d) reached", peerAddr, s.maxConnsPerIP)
+		s.Log.Printf("warning: rejecting connection from %s: per-IP max connections (%d) reached", peerAddr, maxIP)
 		_ = nc.Close()
 		return
 	}

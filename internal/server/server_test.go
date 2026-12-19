@@ -751,8 +751,10 @@ func TestGracefulShutdownClosesActiveConns(t *testing.T) {
 
 func TestConnectionCapsGlobalAndPerIP(t *testing.T) {
 	srv, addr, _ := startTestServer(t)
+	srv.mu.Lock()
 	srv.maxConns = 4
 	srv.maxConnsPerIP = 2
+	srv.mu.Unlock()
 
 	c1 := dialClient(t, addr)
 	c1.send(`<stream:stream to='a' xmlns='jabber:client' xmlns:stream='http://etherx.jabber.org/streams' version='1.0'>`)
