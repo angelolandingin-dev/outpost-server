@@ -382,6 +382,15 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 					c.handleUnfurlIQ(n, ch)
 					return
 				}
+			case nsOutpostFileFetch:
+				if !snap.bound || !snap.hasUser {
+					c.replyIQError(n, "auth", "not-authorized")
+					return
+				}
+				if typ == "set" || typ == "get" {
+					c.handleFileFetchIQ(n, ch, snap)
+					return
+				}
 			case nsOutpostPassword:
 				if !snap.bound || !snap.hasUser {
 					c.replyIQError(n, "auth", "not-authorized")
