@@ -79,18 +79,34 @@ func TestCheckSelectsManagerAssetAndUsesETagAndFallback(t *testing.T) {
 		t.Fatalf("unexpected cached info: %+v hits=%d", info2, hits)
 	}
 
-	// Rate-limited API falls back to HEAD /releases/latest redirect.
+	// Rate-limited API falls back to HEAD /releases/latest redirect (stable) or releases.atom (prerelease).
 	rateLimitedAPI := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer rateLimitedAPI.Close()
 	webSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/angelolandingin-dev/outpost-server/releases/latest" {
+		switch r.URL.Path {
+		case "/angelolandingin-dev/outpost-server/releases/latest":
 			w.Header().Set("Location", "https://github.com/angelolandingin-dev/outpost-server/releases/tag/v0.4.5")
 			w.WriteHeader(http.StatusFound)
-			return
+		case "/angelolandingin-dev/outpost-server/releases.atom":
+			w.Header().Set("Content-Type", "application/atom+xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.5.0-beta.1</id>
+    <updated>2026-12-22T01:05:00Z</updated>
+    <link rel="alternate" href="https://github.com/angelolandingin-dev/outpost-server/releases/tag/v0.5.0-beta.1"/>
+  </entry>
+  <entry>
+    <id>tag:github.com,2008:Repository/1/v0.4.5</id>
+    <updated>2026-12-20T01:05:00Z</updated>
+    <link rel="alternate" href="https://github.com/angelolandingin-dev/outpost-server/releases/tag/v0.4.5"/>
+  </entry>
+</feed>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
 		}
-		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer webSrv.Close()
 
@@ -100,6 +116,10 @@ func TestCheckSelectsManagerAssetAndUsesETagAndFallback(t *testing.T) {
 	fb := c2.Check(context.Background(), "0.4.1", false, true)
 	if !fb.HasUpdate || fb.LatestVersion != "0.4.5" || fb.AssetName != ManagerAssetName {
 		t.Fatalf("unexpected fallback info: %+v", fb)
+	}
+	fbPre := c2.Check(context.Background(), "0.4.5", true, true)
+	if !fbPre.HasUpdate || fbPre.LatestVersion != "0.5.0-beta.1" || !fbPre.IsPrerelease || fbPre.AssetName != ManagerAssetName {
+		t.Fatalf("unexpected prerelease atom fallback info: %+v", fbPre)
 	}
 }
 

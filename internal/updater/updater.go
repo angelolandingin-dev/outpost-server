@@ -8,6 +8,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -256,7 +257,7 @@ func (c *Client) Check(ctx context.Context, currentVersion string, includePrerel
 
 	resp, err := c.httpClient(15 * time.Second).Do(req)
 	if err != nil {
-		if fallback, ok := c.fetchViaRedirect(ctx, info, includePrereleases); ok {
+		if fallback, ok := c.fetchViaWebFallback(ctx, info, includePrereleases); ok {
 			return fallback
 		}
 		info.Error = fmt.Sprintf("update check failed: %v", err)
@@ -277,7 +278,7 @@ func (c *Client) Check(ctx context.Context, currentVersion string, includePrerel
 		return info
 	}
 	if resp.StatusCode != http.StatusOK {
-		if fallback, ok := c.fetchViaRedirect(ctx, info, includePrereleases); ok {
+		if fallback, ok := c.fetchViaWebFallback(ctx, info, includePrereleases); ok {
 			return fallback
 		}
 		info.Error = fmt.Sprintf("GitHub API returned status %d", resp.StatusCode)
@@ -288,7 +289,7 @@ func (c *Client) Check(ctx context.Context, currentVersion string, includePrerel
 	if includePrereleases {
 		var rels []githubRelease
 		if err := json.NewDecoder(resp.Body).Decode(&rels); err != nil {
-			if fallback, ok := c.fetchViaRedirect(ctx, info, includePrereleases); ok {
+			if fallback, ok := c.fetchViaWebFallback(ctx, info, includePrereleases); ok {
 				return fallback
 			}
 			info.Error = fmt.Sprintf("failed to decode releases: %v", err)
@@ -310,7 +311,7 @@ func (c *Client) Check(ctx context.Context, currentVersion string, includePrerel
 		}
 	} else {
 		if err := json.NewDecoder(resp.Body).Decode(&chosen); err != nil {
-			if fallback, ok := c.fetchViaRedirect(ctx, info, includePrereleases); ok {
+			if fallback, ok := c.fetchViaWebFallback(ctx, info, includePrereleases); ok {
 				return fallback
 			}
 			info.Error = fmt.Sprintf("failed to decode release: %v", err)
@@ -325,6 +326,95 @@ func (c *Client) Check(ctx context.Context, currentVersion string, includePrerel
 		c.mu.Unlock()
 	}
 	return info
+}
+
+type githubAtomFeed struct {
+	Entries []githubAtomEntry `xml:"entry"`
+}
+
+type githubAtomEntry struct {
+	ID      string           `xml:"id"`
+	Updated string           `xml:"updated"`
+	Links   []githubAtomLink `xml:"link"`
+}
+
+type githubAtomLink struct {
+	Href string `xml:"href,attr"`
+}
+
+func extractTagFromAtomEntry(e githubAtomEntry) string {
+	const marker = "/releases/tag/"
+	for _, l := range e.Links {
+		if idx := strings.Index(l.Href, marker); idx != -1 {
+			tag := strings.TrimSpace(l.Href[idx+len(marker):])
+			if q := strings.IndexAny(tag, "?#/"); q != -1 {
+				tag = tag[:q]
+			}
+			if tag != "" {
+				return tag
+			}
+		}
+	}
+	if idx := strings.LastIndex(e.ID, "/"); idx != -1 {
+		return strings.TrimSpace(e.ID[idx+1:])
+	}
+	return ""
+}
+
+func (c *Client) fetchViaWebFallback(ctx context.Context, info Info, includePrereleases bool) (Info, bool) {
+	if includePrereleases {
+		return c.fetchViaAtom(ctx, info, true)
+	}
+	return c.fetchViaRedirect(ctx, info, false)
+}
+
+func (c *Client) fetchViaAtom(ctx context.Context, info Info, includePrereleases bool) (Info, bool) {
+	atomURL := fmt.Sprintf("%s/%s/%s/releases.atom", c.webBase(), c.owner(), c.repo())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, atomURL, nil)
+	if err != nil {
+		return info, false
+	}
+	req.Header.Set("Accept", "application/atom+xml, application/xml")
+	req.Header.Set("User-Agent", fmt.Sprintf("OutpostServer/%s", info.CurrentVersion))
+	resp, err := c.httpClient(12 * time.Second).Do(req)
+	if err != nil {
+		return info, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return info, false
+	}
+	var feed githubAtomFeed
+	if err := xml.NewDecoder(io.LimitReader(resp.Body, 512*1024)).Decode(&feed); err != nil {
+		return info, false
+	}
+	var bestTag, bestUpdated string
+	for _, entry := range feed.Entries {
+		tag := extractTagFromAtomEntry(entry)
+		if tag == "" {
+			continue
+		}
+		if bestTag == "" || IsNewerVersion(strings.TrimPrefix(tag, "v"), strings.TrimPrefix(bestTag, "v")) {
+			bestTag = tag
+			bestUpdated = strings.TrimSpace(entry.Updated)
+		}
+	}
+	if bestTag == "" {
+		return info, false
+	}
+	ver := strings.TrimPrefix(bestTag, "v")
+	info.LatestVersion = ver
+	info.IsPrerelease = strings.Contains(ver, "-")
+	info.PublishedAt = bestUpdated
+	info.ReleaseURL = fmt.Sprintf("%s/%s/%s/releases/tag/%s", c.webBase(), c.owner(), c.repo(), bestTag)
+	info.DownloadURL = fmt.Sprintf("%s/%s/%s/releases/download/%s/%s", c.webBase(), c.owner(), c.repo(), bestTag, ManagerAssetName)
+	info.AssetName = ManagerAssetName
+	info.HasUpdate = ShouldOfferRelease(ver, info.CurrentVersion, includePrereleases, info.IsPrerelease)
+	info.Error = ""
+	if info.HasUpdate {
+		info.ReleaseNotes = fmt.Sprintf("Outpost Server %s is available. View full release notes on GitHub.", bestTag)
+	}
+	return info, true
 }
 
 func (c *Client) fetchViaRedirect(ctx context.Context, info Info, includePrereleases bool) (Info, bool) {
