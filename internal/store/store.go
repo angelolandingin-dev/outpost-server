@@ -33,7 +33,7 @@ const (
 	pbkdf2Iterations       = 600000
 	MaxOfflinePerUser      = 5000
 	MaxOfflineBytesPerUser = 64 << 20 // 64 MiB
-	schemaVersion          = 8
+	schemaVersion          = 9
 )
 
 var (
@@ -572,6 +572,47 @@ func (s *Store) migrate() error {
 			return err
 		}
 		cur = 8
+	}
+
+	if cur < 9 {
+		if err := s.runMigrationTx(9, func(tx *sql.Tx) error {
+			hasMessages, err := tableExistsQuery(tx, "messages")
+			if err != nil {
+				return err
+			}
+			if !hasMessages {
+				return nil
+			}
+			v9 := []string{
+				`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+					body,
+					file_meta,
+					content='messages',
+					content_rowid='id',
+					tokenize='unicode61'
+				)`,
+				`CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+					INSERT INTO messages_fts(rowid, body, file_meta) VALUES (new.id, new.body, new.file_meta);
+				END`,
+				`CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+					INSERT INTO messages_fts(messages_fts, rowid, body, file_meta) VALUES ('delete', old.id, old.body, old.file_meta);
+				END`,
+				`CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF body, file_meta, is_deleted ON messages BEGIN
+					INSERT INTO messages_fts(messages_fts, rowid, body, file_meta) VALUES ('delete', old.id, old.body, old.file_meta);
+					INSERT INTO messages_fts(rowid, body, file_meta) VALUES (new.id, new.body, new.file_meta);
+				END`,
+				`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`,
+			}
+			for _, q := range v9 {
+				if _, err := tx.Exec(q); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		cur = 9
 	}
 
 	return nil

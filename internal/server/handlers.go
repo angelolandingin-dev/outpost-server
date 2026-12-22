@@ -364,6 +364,42 @@ func (c *Conn) handleIQ(n *xmlstream.Node) {
 				if c.handleByteStreamIQ(n, ch, typ) {
 					return
 				}
+			case nsOutpostSearch:
+				if !snap.bound || !snap.hasUser {
+					c.replyIQError(n, "auth", "not-authorized")
+					return
+				}
+				if typ == "get" {
+					c.handleSearchIQ(n, ch, snap)
+					return
+				}
+			case nsOutpostUnfurl:
+				if !snap.bound || !snap.hasUser {
+					c.replyIQError(n, "auth", "not-authorized")
+					return
+				}
+				if typ == "get" {
+					c.handleUnfurlIQ(n, ch)
+					return
+				}
+			case nsOutpostPassword:
+				if !snap.bound || !snap.hasUser {
+					c.replyIQError(n, "auth", "not-authorized")
+					return
+				}
+				if typ == "set" {
+					c.handlePasswordIQ(n, ch, snap)
+					return
+				}
+			case nsOutpostSessions:
+				if !snap.bound || !snap.hasUser {
+					c.replyIQError(n, "auth", "not-authorized")
+					return
+				}
+				if typ == "get" || typ == "set" {
+					c.handleSessionsIQ(n, ch, typ, snap)
+					return
+				}
 			}
 		case "si":
 			if c.handleSIQ(n, ch) {
@@ -619,6 +655,10 @@ func (c *Conn) handleDiscoInfo(n *xmlstream.Node) {
 		nsPing,
 		"http://jabber.org/protocol/si",
 		"http://jabber.org/protocol/bytestreams",
+		nsOutpostSearch,
+		nsOutpostUnfurl,
+		nsOutpostPassword,
+		nsOutpostSessions,
 	} {
 		q.AddChild(xmlstream.NewNS("feature", nsDiscoInfo, "var", f))
 	}

@@ -188,15 +188,23 @@ func TestHistoryStoreMessagesVisibilityAndState(t *testing.T) {
 		t.Fatalf("reaction toggle off: %v", err)
 	}
 	checkReactions(`[{"user":"Alice","uid":1,"emoji":"🔥"}]`)
-	// Different emoji replaces the user's previous entry.
+	// Different emoji adds a second distinct reaction for the same user.
 	if _, err := st.ToggleMessageReaction("dm", "1:2", "m1", bob, "Bob", "❤"); err != nil {
 		t.Fatalf("reaction add bob2: %v", err)
 	}
 	if _, err := st.ToggleMessageReaction("dm", "1:2", "m1", bob, "Bob", "😀"); err != nil {
-		t.Fatalf("reaction replace bob: %v", err)
+		t.Fatalf("reaction add bob3: %v", err)
+	}
+	checkReactions(`[{"user":"Alice","uid":1,"emoji":"🔥"},{"user":"Bob","uid":2,"emoji":"❤"},{"user":"Bob","uid":2,"emoji":"😀"}]`)
+	// Toggling off one of Bob's emojis keeps his other distinct emoji.
+	if _, err := st.ToggleMessageReaction("dm", "1:2", "m1", bob, "Bob", "❤"); err != nil {
+		t.Fatalf("reaction toggle off one of bob's: %v", err)
 	}
 	checkReactions(`[{"user":"Alice","uid":1,"emoji":"🔥"},{"user":"Bob","uid":2,"emoji":"😀"}]`)
-	// Empty emoji clears the user's entry.
+	// Add another emoji for Bob, then empty emoji clears all of Bob's entries while preserving Alice's.
+	if _, err := st.ToggleMessageReaction("dm", "1:2", "m1", bob, "Bob", "🎉"); err != nil {
+		t.Fatalf("reaction add bob4: %v", err)
+	}
 	if _, err := st.ToggleMessageReaction("dm", "1:2", "m1", bob, "Bob", ""); err != nil {
 		t.Fatalf("reaction clear bob: %v", err)
 	}
