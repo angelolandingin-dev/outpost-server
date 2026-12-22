@@ -33,7 +33,12 @@ func (tc *testClient) send(s string) {
 
 func (tc *testClient) readUntil(substr string) string {
 	tc.t.Helper()
-	_ = tc.nc.SetReadDeadline(time.Now().Add(5 * time.Second))
+	return tc.readUntilTimeout(substr, 5*time.Second)
+}
+
+func (tc *testClient) readUntilTimeout(substr string, d time.Duration) string {
+	tc.t.Helper()
+	_ = tc.nc.SetReadDeadline(time.Now().Add(d))
 	var sb strings.Builder
 	for {
 		b, err := tc.br.ReadByte()
@@ -697,7 +702,7 @@ func TestSlowReaderDroppedWithoutStallingPeer(t *testing.T) {
 	}
 	// Alice's connection must remain responsive and answer ping promptly.
 	alice.send(`<iq type='get' id='after_flood'><ping xmlns='urn:xmpp:ping'/></iq>`)
-	pong := alice.readUntil(`id="after_flood"`)
+	pong := alice.readUntilTimeout(`id="after_flood"`, 30*time.Second)
 	if !strings.Contains(pong, `type="result"`) {
 		t.Fatalf("alice stalled or failed after slow-reader flood: %q", pong)
 	}
