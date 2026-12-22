@@ -26,9 +26,10 @@ func historyNowUTC() string {
 
 // ReactionEntry is one persisted reaction on a message. reactions_json holds a
 // JSON array of these entries (canonical empty form is "[]"; the legacy schema
-// default "{}" is also accepted as empty). A user has at most one reaction per
-// message: ToggleMessageReaction replaces an existing emoji or removes the
-// entry when the same emoji (or an empty emoji) is sent.
+// default "{}" is also accepted as empty). A user may hold multiple distinct
+// emoji reactions on the same message: ToggleMessageReaction removes a matching
+// (uid, emoji) pair, appends a new distinct emoji, or removes all reactions by
+// uid when emoji is empty.
 type ReactionEntry struct {
 	User  string `json:"user"`
 	UID   int64  `json:"uid"`
@@ -308,8 +309,11 @@ func parseReactionEntries(raw string) []ReactionEntry {
 }
 
 // ToggleMessageReaction applies a per-user reaction toggle to the stored
-// reactions_json array: an empty emoji or repeating the user's current emoji
-// removes the user's entry; a different emoji replaces it.
+// reactions_json array:
+//   - If emoji is empty, all reactions by uid on this message are removed.
+//   - If (uid, emoji) already exists on this message, only that specific pair
+//     is removed while keeping uid's other distinct emojis.
+//   - Otherwise (uid, emoji) is appended while keeping existing reactions.
 func (s *Store) ToggleMessageReaction(convoType, convoKey, msgID string, uid int64, display, emoji string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -328,24 +332,25 @@ func (s *Store) ToggleMessageReaction(convoType, convoKey, msgID string, uid int
 	entries := parseReactionEntries(current)
 	emoji = strings.TrimSpace(emoji)
 	next := make([]ReactionEntry, 0, len(entries)+1)
-	found := false
-	for _, e := range entries {
-		if e.UID == uid {
-			found = true
-			if emoji == "" || e.Emoji == emoji {
-				continue // remove (toggle off or explicit clear)
-			}
-			e.Emoji = emoji
-			if display != "" {
-				e.User = display
+	if emoji == "" {
+		for _, e := range entries {
+			if e.UID == uid {
+				continue
 			}
 			next = append(next, e)
-			continue
 		}
-		next = append(next, e)
-	}
-	if !found && emoji != "" {
-		next = append(next, ReactionEntry{User: display, UID: uid, Emoji: emoji})
+	} else {
+		removed := false
+		for _, e := range entries {
+			if e.UID == uid && e.Emoji == emoji {
+				removed = true
+				continue
+			}
+			next = append(next, e)
+		}
+		if !removed {
+			next = append(next, ReactionEntry{User: display, UID: uid, Emoji: emoji})
+		}
 	}
 	return s.writeReactionsByID(id, next)
 }

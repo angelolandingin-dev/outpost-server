@@ -44,8 +44,12 @@ const (
 	nsMucOwner    = "http://jabber.org/protocol/muc#owner"
 	nsMucAdmin    = "http://jabber.org/protocol/muc#admin"
 	nsDiscoItems  = "http://jabber.org/protocol/disco#items"
-	nsSI          = "http://jabber.org/protocol/si"
-	nsByteStreams = "http://jabber.org/protocol/bytestreams"
+	nsSI              = "http://jabber.org/protocol/si"
+	nsByteStreams     = "http://jabber.org/protocol/bytestreams"
+	nsOutpostSearch   = "outpost:search"
+	nsOutpostUnfurl   = "outpost:unfurl"
+	nsOutpostPassword = "outpost:password"
+	nsOutpostSessions = "outpost:sessions"
 )
 
 const (
@@ -78,6 +82,7 @@ type Server struct {
 	preAuthTimeout time.Duration
 	idleTimeout    time.Duration
 	authLimiter    *authRateLimiter
+	unfurlCache    *unfurlCache
 	startedAt      time.Time
 
 	tlsMu     sync.RWMutex
@@ -128,6 +133,7 @@ func newServerWithTLS(cfg config.Config, st *store.Store, logger *log.Logger, tc
 		preAuthTimeout: defaultPreAuthTimeout,
 		idleTimeout:    defaultIdleTimeout,
 		authLimiter:    newAuthRateLimiter(defaultAuthRateMaxPerIP, defaultAuthRateMaxPerAccount, defaultAuthRateWindow, defaultAuthRateMaxEntries),
+		unfurlCache:    newUnfurlCache(unfurlCacheTTL, unfurlCacheMaxEntries),
 		startedAt:      time.Now().UTC(),
 		conns:          make(map[int64]map[*Conn]struct{}),
 		allActive:      make(map[*Conn]struct{}),
