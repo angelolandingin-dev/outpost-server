@@ -265,6 +265,21 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 		}
 		targets = append(targets, rc)
 	}
+	deferOffline := n.Get("defer_offline") == "1" || si.Get("defer_offline") == "1"
+	isFetchServe := n.Get("fetch_serve") == "1" || si.Get("fetch_serve") == "1"
+	fileName := ""
+	caption := strings.TrimSpace(n.Get("fdescription"))
+	if caption == "" {
+		caption = strings.TrimSpace(si.Get("fdescription"))
+	}
+	if fileNode != nil {
+		fileName = strings.TrimSpace(fileNode.Get("name"))
+	}
+	if !isFetchServe && fileSize > 0 {
+		dmKey := historyDMKey(self.user.ID, targetUser.ID)
+		c.srv.recordFileTransferHistory("dm", dmKey, self.user.ID, targetUser.ID, hash, fileName, fileSize, hash, caption)
+	}
+
 	if len(targets) == 0 {
 		if readyOther > 0 {
 			// The target is online on other resources: reject stale cached
@@ -274,6 +289,10 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 		}
 		if targetUser.ID == self.user.ID {
 			c.replyFileIQError(n, bare, "not-acceptable", "cancel")
+			return true
+		}
+		if deferOffline {
+			_ = c.writeNode(buildSIRecordedResult(n.Get("id"), bare, self.fullJID, hash, sid, false))
 			return true
 		}
 		return c.srv.handleOfflineSIOffer(c, n, si, self, targetUser, bare, sid, hash, fileSize, fileNode)
@@ -312,6 +331,10 @@ func (c *Conn) handleSIOffer(n, si *xmlstream.Node, self connSnapshot) bool {
 	if !delivered {
 		if offerID != "" {
 			c.srv.filesState().deleteRelay(self.user.ID, offerID)
+		}
+		if deferOffline {
+			_ = c.writeNode(buildSIRecordedResult(n.Get("id"), bare, self.fullJID, hash, sid, false))
+			return true
 		}
 		return c.srv.handleOfflineSIOffer(c, n, si, self, targetUser, bare, sid, hash, fileSize, fileNode)
 	}
@@ -364,6 +387,15 @@ func (c *Conn) relayRoomSIOffer(n, si *xmlstream.Node, self connSnapshot, roomBa
 	fileName := ""
 	if fileNode != nil {
 		fileName = strings.TrimSpace(fileNode.Get("name"))
+	}
+	caption := strings.TrimSpace(n.Get("fdescription"))
+	if caption == "" {
+		caption = strings.TrimSpace(si.Get("fdescription"))
+	}
+	deferOffline := n.Get("defer_offline") == "1" || si.Get("defer_offline") == "1"
+	isFetchServe := n.Get("fetch_serve") == "1" || si.Get("fetch_serve") == "1"
+	if !isFetchServe && fileSize > 0 {
+		c.srv.recordFileTransferHistory("room", roomKey, self.user.ID, 0, hash, fileName, fileSize, hash, caption)
 	}
 	now := time.Now()
 	rt := &roomTransfer{
@@ -418,6 +450,10 @@ func (c *Conn) relayRoomSIOffer(n, si *xmlstream.Node, self connSnapshot, roomBa
 		}
 	}
 	if !delivered {
+		if deferOffline {
+			_ = c.writeNode(buildSIRecordedResult(n.Get("id"), roomBare, self.fullJID, hash, sid, true))
+			return true
+		}
 		c.replyFileIQError(n, roomBare, "service-unavailable", "cancel")
 		return true
 	}

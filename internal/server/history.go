@@ -971,6 +971,16 @@ func (c *Conn) handleHistorySync(n *xmlstream.Node, self connSnapshot) {
 			}
 			if row.IsFile && !row.IsDeleted {
 				msg.Set("file", "1")
+				if strings.TrimSpace(row.FileMeta) != "" {
+					var fm map[string]string
+					if json.Unmarshal([]byte(row.FileMeta), &fm) == nil {
+						for _, k := range []string{"fname", "size", "hash", "fdescription"} {
+							if v := strings.TrimSpace(fm[k]); v != "" {
+								msg.Set(k, v)
+							}
+						}
+					}
+				}
 			}
 			if strings.TrimSpace(row.Votes) != "" && !row.IsDeleted {
 				msg.Set("vm", row.Votes)

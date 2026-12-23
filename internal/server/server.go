@@ -46,10 +46,11 @@ const (
 	nsDiscoItems  = "http://jabber.org/protocol/disco#items"
 	nsSI              = "http://jabber.org/protocol/si"
 	nsByteStreams     = "http://jabber.org/protocol/bytestreams"
-	nsOutpostSearch   = "outpost:search"
-	nsOutpostUnfurl   = "outpost:unfurl"
-	nsOutpostPassword = "outpost:password"
-	nsOutpostSessions = "outpost:sessions"
+	nsOutpostSearch    = "outpost:search"
+	nsOutpostUnfurl    = "outpost:unfurl"
+	nsOutpostPassword  = "outpost:password"
+	nsOutpostSessions  = "outpost:sessions"
+	nsOutpostFileFetch = "outpost:file-fetch"
 )
 
 const (
